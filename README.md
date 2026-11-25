@@ -28,7 +28,7 @@ spago install hylograph-layout
 
 ### Graph Layouts
 
-- **Sankey** - Flow diagram layout for directed acyclic graphs (uses `hylograph-graph` for DAG operations)
+- **Sankey** - Flow diagram layout, d3-sankey's algorithm; a graph with cycles has the links that close them set aside as back-edges (depth-first, in the order the rows name the nodes) and routed under the chart. Beyond D3: a column by node, a fixed order within columns, a least height by node, a fixed scale. Hundreds of links with lanes lay out in well under a second.
 - **EdgeBundle** - Hierarchical edge bundling
 - **Chord** - Chord diagram layout
 - **Adjacency** - Adjacency matrix layout

@@ -142,6 +142,14 @@ type SankeyConfig =
   -- | that order through relaxation (D3's `nodeSort`), so a chart whose
   -- | nodes come and go keeps the rest where the reader left them.
   , nodeSort :: Maybe (SankeyNode -> SankeyNode -> Ordering)
+  -- | A node's least height, in pixels, by name: it is as tall as its value
+  -- | at the chart's scale or as this, whichever is more (room for a label,
+  -- | say). Its links still stand down its sides from its top, so a node
+  -- | made taller has room below them. Fitting a chart to `extent`, the
+  -- | scale is the one at which the fullest column, its least heights
+  -- | counted, is exactly full; at a fixed scale (`configAtScale`) the
+  -- | extent is as tall as that column. `const 0.0` (the default) is D3's.
+  , nodeMinHeight :: String -> Number
   }
 
 -- | Node alignment strategy
@@ -298,6 +306,7 @@ defaultSankeyConfig width height =
   , nodeValueStrategy: sankeyNodeValue
   , nodeLayer: const Nothing
   , nodeSort: Nothing
+  , nodeMinHeight: const 0.0
   }
 
 -- | A captured step for debugging/visualization

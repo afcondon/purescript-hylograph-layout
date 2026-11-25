@@ -41,6 +41,7 @@ import Control.Monad.State (State, execState, get, modify_)
 import Data.Array (catMaybes, drop, filter, foldl, length, mapWithIndex, snoc, sortBy, take, (!!))
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (all)
 import Data.Graph.Algorithms (SimpleGraph)
 import Data.Graph.Weighted as WG
 import Data.Int (toNumber)
@@ -49,7 +50,7 @@ import Data.Map (Map)
 import Data.Map as M
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
-import Data.Number (pow)
+import Data.Number (infinity, pow)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Traversable (mapAccumL, mapAccumR)
@@ -157,9 +158,13 @@ scaled scale model =
   nodes = computeNodeLayers model.sankeyNodes config config.extent.x0 config.extent.x1
   columnCount = if Array.null nodes then 0 else countLayers model.sankeyNodes config
   columns = columnsOf nodes
-  columnHeight column =
-    scale.pixelsPerUnit * foldl (\acc node -> acc + node.value) 0.0 column
-      + config.nodePadding * toNumber (max 0 (length column - 1))
+  columnHeight column
+    | all (\node -> config.nodeMinHeight node.name <= 0.0) column =
+        scale.pixelsPerUnit * foldl (\acc node -> acc + node.value) 0.0 column
+          + config.nodePadding * toNumber (max 0 (length column - 1))
+    | otherwise =
+        foldl (\acc node -> acc + max (scale.pixelsPerUnit * node.value) (config.nodeMinHeight node.name)) 0.0 column
+          + config.nodePadding * toNumber (max 0 (length column - 1))
 
 -- ============================================================================
 -- Step 1: Build Graph from Link Inputs
@@ -373,18 +378,17 @@ computeNodeHeights = do
 
 -- | Calculate the global scale factor (ky) - pixels per unit of value
 -- | Uses the minimum scale across all layers to ensure all nodes fit
-calculateGlobalKy :: Array SankeyNode -> Number -> Number -> Number -> Number
-calculateGlobalKy nodes y0 y1 padding =
-  let
-    layers = columnsOf nodes
+calculateGlobalKy :: (String -> Number) -> Array SankeyNode -> Number -> Number -> Number -> Number
+calculateGlobalKy least nodes y0 y1 padding = fittingScale least (columnsOf nodes) (y1 - y0) padding
 
+-- | The scale (pixels to one unit of value) at which every column fits in
+-- | `height`, with `padding` between nodes: the least of the columns'
+-- | scales, leaving out a column that cannot fit at any scale.
+fittingScale :: (String -> Number) -> Array (Array SankeyNode) -> Number -> Number -> Number
+fittingScale least layers height padding =
+  let
     scaleForLayer layerNodes =
-      let
-        totalValue = foldl (\sum node -> sum + node.value) 0.0 layerNodes
-        numNodes = toNumber (length layerNodes)
-        availableHeight = (y1 - y0) - (numNodes - 1.0) * padding
-      in
-        if totalValue > 0.0 then availableHeight / totalValue else 1.0
+      columnScale least (height - (toNumber (length layerNodes) - 1.0) * padding) layerNodes
 
     scales = map scaleForLayer layers
     nonEmptyScales = filter (\s -> s > 0.0) scales
@@ -393,6 +397,45 @@ calculateGlobalKy nodes y0 y1 padding =
     case Array.head nonEmptyScales of
       Just firstScale -> foldl min firstScale nonEmptyScales
       Nothing -> 1.0
+
+-- | The scale at which a column's nodes are `available` pixels tall in
+-- | all, a node being as tall as its value at the scale or as its least
+-- | height (`least`, by name), whichever is more. 1.0 for a column with no
+-- | value; no more than 0.0 where the least heights alone do not fit.
+-- | Where no node has a least height it is D3's: `available` over the
+-- | column's value.
+columnScale :: (String -> Number) -> Number -> Array SankeyNode -> Number
+columnScale least available column =
+  if not (totalValue > 0.0) then 1.0
+  else if all (\node -> least node.name <= 0.0) column then available / totalValue
+  else fromMaybe (-1.0) (Array.findMap within segments)
+  where
+  totalValue = foldl (\sum node -> sum + node.value) 0.0 column
+
+  -- a node with no value is its least height at any scale
+  still = foldl (\sum node -> if node.value > 0.0 then sum else sum + max 0.0 (least node.name)) 0.0 column
+
+  -- the nodes with value, by the scale at which their value outgrows
+  -- their least height
+  flowing = Array.sortWith _.turn $ Array.mapMaybe
+    (\node -> if node.value > 0.0 then Just { value: node.value, least: max 0.0 (least node.name), turn: max 0.0 (least node.name) / node.value } else Nothing)
+    column
+
+  -- between the j-th turn and the next, the first j nodes are as tall as
+  -- their value and the rest as their least height: a straight line in
+  -- the scale, which meets `available` once if at all
+  segments = Array.range 1 (length flowing) <#> \j ->
+    let
+      grown = Array.take j flowing
+      held = Array.drop j flowing
+      scale = (available - still - foldl (\sum f -> sum + f.least) 0.0 held) / foldl (\sum f -> sum + f.value) 0.0 grown
+    in
+      { scale
+      , from: maybe 0.0 _.turn (Array.last grown)
+      , to: maybe infinity _.turn (Array.head held)
+      }
+
+  within segment = if segment.scale >= segment.from && segment.scale <= segment.to then Just segment.scale else Nothing
 
 -- | The nodes of each column from 0 to the furthest, in the order given;
 -- | a column no node is in is empty. (A node in a column below 0 is in
@@ -431,7 +474,7 @@ computeNodeBreadths = do
 
   -- CRITICAL: Set link widths NOW, before relaxation (D3 does this in initializeNodeBreadths)
   -- Without this, targetTop/sourceTop use link.width=0 and calculations are wrong
-  let ky = calculateGlobalKy nodesWithY extent.y0 extent.y1 adjustedPadding
+  let ky = calculateGlobalKy config.nodeMinHeight nodesWithY extent.y0 extent.y1 adjustedPadding
   let linksWithWidth = map (\link -> link { width = link.value * ky }) model.sankeyLinks
 
   -- Step 6c: Run relaxation iterations to minimize crossings
@@ -508,7 +551,7 @@ initializeNodeBreadths nodes _links config padding y0 y1 =
 
     -- Calculate ky: vertical scale factor (pixels per unit of value)
     totalHeight = y1 - y0
-    ky = calculateKy layers totalHeight padding
+    ky = fittingScale config.nodeMinHeight layers totalHeight padding
 
     -- Position nodes in each layer vertically (using adjusted padding from caller)
     -- D3 uses input order - no sorting here
@@ -519,40 +562,20 @@ initializeNodeBreadths nodes _links config padding y0 y1 =
   in
     positioned
   where
-  -- Calculate the scale factor (ky) - how many pixels per unit of value
-  calculateKy :: Array (Array SankeyNode) -> Number -> Number -> Number
-  calculateKy layers height padding =
-    let
-      scaleForLayer :: Array SankeyNode -> Number
-      scaleForLayer layerNodes =
-        let
-          totalValue = foldl (\sum node -> sum + node.value) 0.0 layerNodes
-          numNodes = toNumber (length layerNodes)
-          availableHeight = height - (numNodes - 1.0) * padding
-        in
-          if totalValue > 0.0 then availableHeight / totalValue else 1.0
-
-      scales = map scaleForLayer layers
-      nonEmptyScales = filter (\s -> s > 0.0) scales
-    in
-      case Array.head nonEmptyScales of
-        Just firstScale -> foldl min firstScale nonEmptyScales
-        Nothing -> 1.0
-
   -- Position all nodes in a single layer
   positionLayer :: Number -> Number -> Number -> Array SankeyNode -> Array SankeyNode
-  positionLayer ky padding yStart layerNodes =
+  positionLayer ky gap yStart layerNodes =
     let
       -- Phase 1: Stack nodes vertically with padding
       stacked = foldl
         ( \acc node ->
             let
               currentY = acc.y
-              nodeHeight = node.value * ky
+              nodeHeight = max (node.value * ky) (config.nodeMinHeight node.name)
               positioned = node { y0 = currentY, y1 = currentY + nodeHeight }
             in
               { nodes: Array.snoc acc.nodes positioned
-              , y: currentY + nodeHeight + padding
+              , y: currentY + nodeHeight + gap
               }
         )
         { nodes: [], y: yStart }
@@ -561,7 +584,7 @@ initializeNodeBreadths nodes _links config padding y0 y1 =
       -- Phase 2: Add extra spacing adjustment (D3 sankey.js:223-228)
       -- This distributes unused vertical space evenly across nodes
       lastY = stacked.y
-      extraSpacing = (y1 - lastY + padding) / (toNumber (length layerNodes) + 1.0)
+      extraSpacing = (y1 - lastY + gap) / (toNumber (length layerNodes) + 1.0)
 
       adjusted = mapWithIndex
         ( \i node ->
@@ -898,7 +921,7 @@ computeLinkBreadths = do
   let config = model.config
 
   -- First, set link widths based on values (need ky from nodes)
-  let ky = calculateGlobalKy model.sankeyNodes config.extent.y0 config.extent.y1 config.nodePadding
+  let ky = calculateGlobalKy config.nodeMinHeight model.sankeyNodes config.extent.y0 config.extent.y1 config.nodePadding
   let linksWithWidth = map (\link -> link { width = link.value * ky }) model.sankeyLinks
 
   -- Then calculate y positions for each link
@@ -951,7 +974,7 @@ computeBackEdgeBreadths :: State SankeyGraphModel Unit
 computeBackEdgeBreadths = do
   model <- get
   let config = model.config
-  let ky = calculateGlobalKy model.sankeyNodes config.extent.y0 config.extent.y1 config.nodePadding
+  let ky = calculateGlobalKy config.nodeMinHeight model.sankeyNodes config.extent.y0 config.extent.y1 config.nodePadding
   let widened = sortBy (\a b -> compare a.index b.index) (map (\link -> link { width = link.value * ky }) model.backEdgeLinks)
   let
     -- the forward links' widths on each side of each node, summed in link order
