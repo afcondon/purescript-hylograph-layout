@@ -5,28 +5,54 @@
 -- | Starts with Array SankeyLinkInput and generates nodes dynamically.
 -- |
 -- | Reference: https://github.com/d3/d3-sankey (ISC License)
+-- |
+-- | **Cycles.** d3-sankey throws on a cycle. Here a depth-first search sets
+-- | aside, as a back-edge, every link that returns to a node still on the
+-- | search's path: the search starts from each node in the order the rows
+-- | first name it, and follows a node's links in the same order (of their
+-- | targets' first naming). So a graph that is one cycle, with no node
+-- | without a link in, starts from the node named first, and the link back
+-- | to it is the one set aside. A link from a node to itself is always a
+-- | back-edge. The rest is a DAG and is laid out as d3-sankey would lay it
+-- | out; the back-edges keep their widths and a place on their nodes
+-- | (`computeBackEdgeBreadths`), and `DataViz.Layout.Sankey.BackEdge` routes
+-- | them under the chart.
+-- |
+-- | **Size.** Through 0.6.0 every step looked nodes and links up by
+-- | scanning arrays (`find`, `filter` inside loops and inside sort
+-- | comparators), so relaxation was cubic or worse in practice: 677 links,
+-- | with lanes, took 20 to 30 s. They are now looked up in maps built once a
+-- | step, with the same arithmetic in the same order, so every position is
+-- | what it was, to the bit. The rows are folded in without `State`, and the
+-- | back-edge search keeps its own stack: both overflowed the JS stack at
+-- | about 3,000 rows or 3,000 nodes deep, which lanes reach quickly.
 module DataViz.Layout.Sankey.Compute
   ( epsilon
   , computeLayout
   , computeLayoutWithConfig
   , Scale
   , configAtScale
+  , computeLayoutAtScale
   ) where
 
 import Prelude
 
 import Control.Monad.State (State, execState, get, modify_)
-import Data.Array (catMaybes, filter, find, foldl, length, mapWithIndex, snoc, sortBy, (!!))
+import Data.Array (catMaybes, drop, filter, foldl, length, mapWithIndex, snoc, sortBy, take, (!!))
 import Data.Array as Array
-import Data.Foldable (for_)
-import Data.Graph.Algorithms (findBackEdges)
+import Data.Array.NonEmpty as NonEmptyArray
+import Data.Graph.Algorithms (SimpleGraph)
 import Data.Graph.Weighted as WG
 import Data.Int (toNumber)
+import Data.List (List(..), (:))
+import Data.Map (Map)
 import Data.Map as M
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Number (pow)
+import Data.Set (Set)
 import Data.Set as Set
+import Data.Traversable (mapAccumL, mapAccumR)
 import Data.Tuple (Tuple(..))
 import DataViz.Layout.Sankey.Types (Alignment(..), CycleAnalysis, CycleTopology(..), FlowContext, LinkCSVRow, LinkColorMode(..), LinkID(..), NodeID(..), NodeValueStrategy(..), SankeyConfig, SankeyGraphModel, SankeyLayoutResult, SankeyLink, SankeyNode, defaultSankeyConfig, initialSankeyGraphModel, initialiseSankeyLink, initialiseSankeyNode)
 
@@ -54,30 +80,33 @@ computeLayoutWithConfig
   :: Array LinkCSVRow
   -> SankeyConfig
   -> SankeyLayoutResult
-computeLayoutWithConfig linkInputs config =
-  let
-    -- Run the State computation to build and compute layout
-    finalModel = execState computeSankeyLayout $ initialSankeyGraphModel config
-    cycleAnalysis = classifyBackEdges finalModel.sankeyNodes finalModel.backEdgeLinks
-  in
-    { nodes: finalModel.sankeyNodes
-    , links: finalModel.sankeyLinks
-    , cycleAnalysis
-    }
-  where
-  -- State computation that runs all layout steps
-  computeSankeyLayout :: State SankeyGraphModel Unit
-  computeSankeyLayout = do
-    for_ linkInputs processCSVLink
-    detectAndRemoveBackEdges
-    initialiseSankeyNodes
-    computeNodeValues
-    computeNodeDepths
-    computeNodeHeights
-    computeNodeBreadths
-    computeLinkBreadths
-    computeBackEdgeBreadths
-    assignColors
+computeLayoutWithConfig linkInputs config = resultOf (execState laidOut (read linkInputs config))
+
+-- | The graph read, its cycles broken, and each node's value, depth and
+-- | height: everything before the nodes are placed, none of which depends
+-- | on `extent`.
+read :: Array LinkCSVRow -> SankeyConfig -> SankeyGraphModel
+read linkInputs config = flip execState (addRows linkInputs (initialSankeyGraphModel config)) do
+  detectAndRemoveBackEdges
+  initialiseSankeyNodes
+  computeNodeValues
+  computeNodeDepths
+  computeNodeHeights
+
+-- | The rest: the nodes placed and relaxed, the links stood on them, colour.
+laidOut :: State SankeyGraphModel Unit
+laidOut = do
+  computeNodeBreadths
+  computeLinkBreadths
+  computeBackEdgeBreadths
+  assignColors
+
+resultOf :: SankeyGraphModel -> SankeyLayoutResult
+resultOf model =
+  { nodes: model.sankeyNodes
+  , links: model.sankeyLinks
+  , cycleAnalysis: classifyBackEdges model.sankeyNodes model.backEdgeLinks
+  }
 
 -- | A scale fixed by the caller, where `extent` would otherwise fit the
 -- | chart to a box: `pixelsPerUnit` is the height of one unit of value, and
@@ -94,11 +123,27 @@ type Scale = { pixelsPerUnit :: Number, columnPitch :: Number }
 -- | computeLayoutWithConfig rows (configAtScale scale rows config)
 -- | ```
 -- |
--- | It runs the layout as far as the columns (no relaxation), which is all
--- | the extent depends on. The scale comes out to within rounding: the
--- | layout still divides the height it is given by the fullest column.
+-- | which is `computeLayoutAtScale scale rows config`, but for reading the
+-- | graph twice. It runs the layout as far as the columns (no relaxation),
+-- | which is all the extent depends on. The scale comes out to within
+-- | rounding: the layout still divides the height it is given by the
+-- | fullest column.
 configAtScale :: Scale -> Array LinkCSVRow -> SankeyConfig -> SankeyConfig
-configAtScale scale linkInputs config =
+configAtScale scale linkInputs config = scaled scale (read linkInputs config)
+
+-- | `computeLayoutWithConfig rows (configAtScale scale rows config)`, the
+-- | same to the bit, reading the graph once.
+computeLayoutAtScale :: Scale -> Array LinkCSVRow -> SankeyConfig -> SankeyLayoutResult
+computeLayoutAtScale scale linkInputs config =
+  resultOf $ flip execState model do
+    modify_ _ { config = scaled scale model }
+    laidOut
+  where
+  model = read linkInputs config
+
+-- | The configuration of a model read, with the extent its scale gives.
+scaled :: Scale -> SankeyGraphModel -> SankeyConfig
+scaled scale model =
   config
     { extent =
         { x0: config.extent.x0
@@ -108,16 +153,10 @@ configAtScale scale linkInputs config =
         }
     }
   where
-  model = flip execState (initialSankeyGraphModel config) do
-    for_ linkInputs processCSVLink
-    detectAndRemoveBackEdges
-    initialiseSankeyNodes
-    computeNodeValues
-    computeNodeDepths
-    computeNodeHeights
+  config = model.config
   nodes = computeNodeLayers model.sankeyNodes config config.extent.x0 config.extent.x1
   columnCount = if Array.null nodes then 0 else countLayers model.sankeyNodes config
-  columns = map (\layer -> filter (\node -> node.layer == layer) nodes) (Array.range 0 (columnCount - 1))
+  columns = columnsOf nodes
   columnHeight column =
     scale.pixelsPerUnit * foldl (\acc node -> acc + node.value) 0.0 column
       + config.nodePadding * toNumber (max 0 (length column - 1))
@@ -126,12 +165,15 @@ configAtScale scale linkInputs config =
 -- Step 1: Build Graph from Link Inputs
 -- ============================================================================
 
+-- | Every row, in order, as a fold. (Through 0.6.0 this was `for_` over
+-- | `State`, which is not stack-safe: it overflowed at about 3,000 rows.)
+addRows :: Array LinkCSVRow -> SankeyGraphModel -> SankeyGraphModel
+addRows rows model = foldl (flip addRow) model rows
+
 -- | Process each row of the CSV to get the information needed to build a Sankey
 -- | Builds the DAG incrementally by adding edges
-processCSVLink :: LinkCSVRow -> State SankeyGraphModel Unit
-processCSVLink link = do
-  model <- get
-
+addRow :: LinkCSVRow -> SankeyGraphModel -> SankeyGraphModel
+addRow link model =
   let
     -- A row may close a cycle, and may run from a node to itself: those are
     -- set aside as back-edges by `detectAndRemoveBackEdges`.
@@ -155,8 +197,8 @@ processCSVLink link = do
               { nodeCount: model.nodeCount + 1, sid: NodeID model.nodeCount, tid: NodeID model.nodeCount, newNodes: [ NodeID model.nodeCount ] }
           | otherwise ->
               { nodeCount: model.nodeCount + 2, sid: NodeID model.nodeCount, tid: NodeID (model.nodeCount + 1), newNodes: [ NodeID model.nodeCount, NodeID (model.nodeCount + 1) ] }
-
-  modify_ _
+  in
+    model
     { linkCount = model.linkCount + 1
     , nodeCount = nodeCount
     , nodeNameToID = M.insert link.s sid $ M.insert link.t tid model.nodeNameToID
@@ -201,17 +243,40 @@ detectAndRemoveBackEdges = do
   if Set.isEmpty backEdgePairs then pure unit -- Acyclic: no changes needed
   else do
     let isBackEdge link = Set.member (Tuple link.sourceIndex link.targetIndex) backEdgePairs
-    let { yes: backLinks, no: forwardLinks } = partitionArray isBackEdge model.sankeyLinks
+    let { yes: backLinks, no: forwardLinks } = Array.partition isBackEdge model.sankeyLinks
     let forwardEdges = Array.filter (\e -> not (Set.member (Tuple e.source e.target) backEdgePairs)) (WG.edges model.graph)
     let forwardGraph = WG.fromEdges forwardEdges
     modify_ _ { graph = forwardGraph, sankeyLinks = forwardLinks, backEdgeLinks = backLinks }
 
--- | Partition an array by a predicate
-partitionArray :: forall a. (a -> Boolean) -> Array a -> { yes :: Array a, no :: Array a }
-partitionArray pred arr = foldl
-  (\acc x -> if pred x then acc { yes = snoc acc.yes x } else acc { no = snoc acc.no x })
-  { yes: [], no: [] }
-  arr
+-- | The edges a depth-first search finds closing a cycle: the same edges,
+-- | found in the same order, as `findBackEdges` in hylograph-graph (roots in
+-- | the order of `graph.nodes`, each node's targets in their order), but the
+-- | search keeps its own stack. hylograph-graph's recurses, and overflowed
+-- | the JS stack on a path about 3,000 nodes deep.
+findBackEdges :: forall node. Ord node => SimpleGraph node -> Set (Tuple node node)
+findBackEdges graph = (foldl fromRoot { unseen: Set.fromFoldable graph.nodes, open: Set.empty, found: Set.empty } graph.nodes).found
+  where
+  targetsOf node = maybe [] Set.toUnfoldable (Map.lookup node graph.edges)
+
+  enter node search = search { unseen = Set.delete node search.unseen, open = Set.insert node search.open }
+
+  fromRoot search root
+    | Set.member root search.unseen = descend ({ node: root, targets: targetsOf root, next: 0 } : Nil) (enter root search)
+    | otherwise = search
+
+  -- the path from the root, deepest node first; `next`: the place in its
+  -- targets the search has reached
+  descend path search = case path of
+    Nil -> search
+    frame : above -> case Array.index frame.targets frame.next of
+      Nothing -> descend above search { open = Set.delete frame.node search.open }
+      Just target
+        | Set.member target search.open ->
+            descend (frame { next = frame.next + 1 } : above) search { found = Set.insert (Tuple frame.node target) search.found }
+        | Set.member target search.unseen ->
+            descend ({ node: target, targets: targetsOf target, next: 0 } : frame { next = frame.next + 1 } : above) (enter target search)
+        | otherwise ->
+            descend (frame { next = frame.next + 1 } : above) search
 
 -- ============================================================================
 -- Step 2: computeNodeLinks - Build sourceLinks/targetLinks arrays
@@ -230,14 +295,19 @@ computeNodeValues = do
   let (NodeValueStrategy valueFn) = model.config.nodeValueStrategy
   -- Include all flows (forward + back-edge) so node values reflect total throughput
   let allLinks = model.sankeyLinks <> model.backEdgeLinks
-  let updatedNodes = (setNodeValue valueFn allLinks) <$> model.sankeyNodes
+  -- each node's flows in the order of the links
+  let incoming = foldl (\acc l -> Map.insertWith (<>) l.targetIndex [ l.value ] acc) Map.empty allLinks
+  let outgoing = foldl (\acc l -> Map.insertWith (<>) l.sourceIndex [ l.value ] acc) Map.empty allLinks
+  let updatedNodes = (setNodeValue valueFn incoming outgoing) <$> model.sankeyNodes
   modify_ _ { sankeyNodes = updatedNodes }
   where
-  setNodeValue :: (FlowContext -> Number) -> Array SankeyLink -> SankeyNode -> SankeyNode
-  setNodeValue valueFn links n = n { value = valueFn { incoming, outgoing } }
-    where
-    incoming = map _.value $ filter (\l -> l.targetIndex == n.index) links
-    outgoing = map _.value $ filter (\l -> l.sourceIndex == n.index) links
+  setNodeValue :: (FlowContext -> Number) -> Map NodeID (Array Number) -> Map NodeID (Array Number) -> SankeyNode -> SankeyNode
+  setNodeValue valueFn incoming outgoing n = n
+    { value = valueFn
+        { incoming: fromMaybe [] (Map.lookup n.index incoming)
+        , outgoing: fromMaybe [] (Map.lookup n.index outgoing)
+        }
+    }
 
 -- ============================================================================
 -- Step 4: computeNodeDepths - Left-to-right BFS (depth)
@@ -253,33 +323,31 @@ computeNodeDepths = do
   -- Start with source nodes only (nodes with no incoming links)
   let sourceNodes = filter (\node -> Set.isEmpty node.targetLinks) model.sankeyNodes
   let initialCurrent = Set.fromFoldable $ map (_.index) sourceNodes
-  let result = bfsDepth model.sankeyNodes 0 initialCurrent n
-  modify_ _ { sankeyNodes = result }
+  -- Collect all targets from nodes in current set (targets = sourceLinks)
+  let depths = breadthFirst _.sourceLinks model.sankeyNodes initialCurrent n
+  modify_ _ { sankeyNodes = model.sankeyNodes <#> \node -> node { depth = fromMaybe node.depth (Map.lookup node.index depths) } }
+
+-- | The last step at which a breadth-first walk along `onward` from `start`
+-- | reaches each node: the longest path to it. Stops after `limit` steps
+-- | (circular link detection). Visits only each step's nodes, where
+-- | through 0.6.0 every step went through every node, which was quadratic
+-- | in a chart's columns.
+breadthFirst :: (SankeyNode -> Set NodeID) -> Array SankeyNode -> Set NodeID -> Int -> Map NodeID Int
+breadthFirst onward nodes start limit = go 0 start Map.empty
   where
-  bfsDepth :: Array SankeyNode -> Int -> Set.Set NodeID -> Int -> Array SankeyNode
-  bfsDepth nodes depth current maxDepth
-    | Set.isEmpty current = nodes
-    | depth > maxDepth = nodes -- Circular link detection
+  byIndex = positionsOf nodes
+
+  go :: Int -> Set NodeID -> Map NodeID Int -> Map NodeID Int
+  go step current reached
+    | Set.isEmpty current = reached
+    | step > limit = reached
     | otherwise =
         let
-          -- Update all nodes in current set to have this depth
-          nodesWithDepth = map
-            ( \node ->
-                if Set.member node.index current then node { depth = depth }
-                else node
-            )
-            nodes
-
-          -- Collect all targets from nodes in current set (targets = sourceLinks)
-          next = foldl
-            ( \acc node ->
-                if Set.member node.index current then Set.union acc node.sourceLinks -- sourceLinks is Set NodeID
-                else acc
-            )
-            Set.empty
-            nodes
+          here = Array.mapMaybe (\id -> Map.lookup id byIndex) (Set.toUnfoldable current)
         in
-          bfsDepth nodesWithDepth (depth + 1) next maxDepth
+          go (step + 1)
+            (foldl (\acc node -> Set.union acc (onward node)) Set.empty here)
+            (foldl (\acc node -> Map.insert node.index step acc) reached here)
 
 -- ============================================================================
 -- Step 5: computeNodeHeights - Right-to-left BFS (height)
@@ -295,33 +363,9 @@ computeNodeHeights = do
   -- Start with sink nodes only (nodes with no outgoing links)
   let sinkNodes = filter (\node -> Set.isEmpty node.sourceLinks) model.sankeyNodes
   let initialCurrent = Set.fromFoldable $ map (_.index) sinkNodes
-  let result = bfsHeight model.sankeyNodes 0 initialCurrent n
-  modify_ _ { sankeyNodes = result }
-  where
-  bfsHeight :: Array SankeyNode -> Int -> Set.Set NodeID -> Int -> Array SankeyNode
-  bfsHeight nodes height current maxHeight
-    | Set.isEmpty current = nodes
-    | height > maxHeight = nodes -- Circular link detection
-    | otherwise =
-        let
-          -- Update all nodes in current set to have this height
-          nodesWithHeight = map
-            ( \node ->
-                if Set.member node.index current then node { nodeHeight = height }
-                else node
-            )
-            nodes
-
-          -- Collect all sources from nodes in current set (sources = targetLinks)
-          next = foldl
-            ( \acc node ->
-                if Set.member node.index current then Set.union acc node.targetLinks -- targetLinks is Set NodeID
-                else acc
-            )
-            Set.empty
-            nodes
-        in
-          bfsHeight nodesWithHeight (height + 1) next maxHeight
+  -- Collect all sources from nodes in current set (sources = targetLinks)
+  let heights = breadthFirst _.targetLinks model.sankeyNodes initialCurrent n
+  modify_ _ { sankeyNodes = model.sankeyNodes <#> \node -> node { nodeHeight = fromMaybe node.nodeHeight (Map.lookup node.index heights) } }
 
 -- ============================================================================
 -- Step 6: computeNodeBreadths - Vertical positioning with relaxation
@@ -332,8 +376,7 @@ computeNodeHeights = do
 calculateGlobalKy :: Array SankeyNode -> Number -> Number -> Number -> Number
 calculateGlobalKy nodes y0 y1 padding =
   let
-    maxLayer = foldl (\acc node -> max acc node.layer) 0 nodes
-    layers = map (\layerIdx -> filter (\node -> node.layer == layerIdx) nodes) (Array.range 0 maxLayer)
+    layers = columnsOf nodes
 
     scaleForLayer layerNodes =
       let
@@ -351,6 +394,17 @@ calculateGlobalKy nodes y0 y1 padding =
       Just firstScale -> foldl min firstScale nonEmptyScales
       Nothing -> 1.0
 
+-- | The nodes of each column from 0 to the furthest, in the order given;
+-- | a column no node is in is empty. (A node in a column below 0 is in
+-- | none, as through 0.6.0.)
+columnsOf :: Array SankeyNode -> Array (Array SankeyNode)
+columnsOf nodes = Array.range 0 maxLayer <#> \layer -> fromMaybe [] (Map.lookup layer grouped)
+  where
+  maxLayer = foldl (\acc node -> max acc node.layer) 0 nodes
+  grouped = Map.fromFoldable $
+    Array.groupBy (\a b -> a.layer == b.layer) (Array.sortWith _.layer nodes) <#> \column ->
+      Tuple (NonEmptyArray.head column).layer (NonEmptyArray.toArray column)
+
 -- | Compute node layers, x positions, and y positions with relaxation
 -- | This is the main positioning algorithm that makes the Sankey look good
 computeNodeBreadths :: State SankeyGraphModel Unit
@@ -365,8 +419,7 @@ computeNodeBreadths = do
   -- Calculate adjusted padding BEFORE initializeNodeBreadths
   -- D3 sankey.js:219: py = Math.min(py, (y1 - y0) / (d3.max(columns, c => c.length) - 1))
   let totalHeight = extent.y1 - extent.y0
-  let maxLayer = foldl (\acc node -> max acc node.layer) 0 nodesWithLayers
-  let layers = map (\layerIdx -> filter (\node -> node.layer == layerIdx) nodesWithLayers) (Array.range 0 maxLayer)
+  let layers = columnsOf nodesWithLayers
   let maxNodesInLayer = foldl (\acc layer -> max acc (length layer)) 0 layers
   let
     adjustedPadding =
@@ -451,12 +504,7 @@ initializeNodeBreadths :: Array SankeyNode -> Array SankeyLink -> SankeyConfig -
 initializeNodeBreadths nodes _links config padding y0 y1 =
   let
     -- Group nodes by layer (preserving input order within each layer)
-    maxLayer = foldl (\acc node -> max acc node.layer) 0 nodes
-    layers = map
-      ( \layerIdx ->
-          maybe identity sortBy config.nodeSort $ filter (\node -> node.layer == layerIdx) nodes
-      )
-      (Array.range 0 maxLayer)
+    layers = map (maybe identity sortBy config.nodeSort) (columnsOf nodes)
 
     -- Calculate ky: vertical scale factor (pixels per unit of value)
     totalHeight = y1 - y0
@@ -541,141 +589,129 @@ initializeNodeBreadths nodes _links config padding y0 y1 =
 -- iteration count, which is what shows this is the only difference.
 relaxation :: Array SankeyNode -> Array SankeyLink -> SankeyConfig -> Number -> Number -> Number -> Array SankeyNode
 relaxation nodes links config padding y0 y1 =
-  let
-    iterations = config.iterations
-  in
-    -- Guard: if iterations <= 0, skip relaxation entirely (prevents NaN from 0/0)
-    if iterations <= 0 then nodes
-    else
-      -- Run iterations with decreasing alpha
-      -- D3 uses exponential decay: alpha = Math.pow(0.99, i)
-      foldl
-        ( \currentNodes i ->
-            let
-              -- Exponential decay matching D3 exactly
-              alpha = pow 0.99 (toNumber i)
-              -- Beta parameter for collision resolution (increases over iterations)
-              beta = max (1.0 - alpha) (toNumber (i + 1) / toNumber iterations)
-              -- Relax right to left (by decreasing layer)
-              rtl = relaxByLayer currentNodes links padding false alpha beta
-              -- Then left to right (by increasing layer)
-              ltr = relaxByLayer rtl links padding true alpha beta
-            in
-              ltr
-        )
-        nodes
-        (Array.range 0 (iterations - 1))
+  -- Guard: if iterations <= 0, skip relaxation entirely (prevents NaN from 0/0)
+  if iterations <= 0 then nodes
+  else
+    let
+      done = relaxed unit
+    in
+      map (\node -> fromMaybe node (Map.lookup node.index done)) nodes
   where
+  iterations = config.iterations
+
+  -- Run iterations with decreasing alpha
+  -- D3 uses exponential decay: alpha = Math.pow(0.99, i)
+  -- (a function, so that it is not worked out when there are no iterations)
+  relaxed :: Unit -> Positions
+  relaxed _ = foldl
+    ( \positions i ->
+        let
+          -- Exponential decay matching D3 exactly
+          alpha = pow 0.99 (toNumber i)
+          -- Beta parameter for collision resolution (increases over iterations)
+          beta = max (1.0 - alpha) (toNumber (i + 1) / toNumber iterations)
+        in
+          -- Relax right to left (by decreasing layer), then left to right
+          relaxByLayer true alpha beta (relaxByLayer false alpha beta positions)
+    )
+    (positionsOf nodes)
+    (Array.range 0 (iterations - 1))
+
   -- D3's ascendingBreadth, unless the caller fixed the order within columns.
   order :: SankeyNode -> SankeyNode -> Ordering
   order = fromMaybe (\a b -> compare a.y0 b.y0) config.nodeSort
 
+  -- each column's nodes, in the order of `nodes`; links by node, in the
+  -- order of `links`
+  columns :: Array (Array NodeID)
+  columns = map (map _.index) (columnsOf nodes)
+  maxLayer = foldl (\acc node -> max acc node.layer) 0 nodes
+  outgoing = linksBy _.sourceIndex links
+  incoming = linksBy _.targetIndex links
+
+  current :: Positions -> Array NodeID -> Array SankeyNode
+  current positions = Array.mapMaybe (\id -> Map.lookup id positions)
+
   -- Relax all nodes layer by layer, with alpha controlling adjustment strength
   -- D3 skips: layer 0 in left-to-right pass, last layer in right-to-left pass
-  relaxByLayer :: Array SankeyNode -> Array SankeyLink -> Number -> Boolean -> Number -> Number -> Array SankeyNode
-  relaxByLayer currentNodes allLinks padding ascending alpha beta =
-    let
-      maxLayer = foldl (\acc node -> max acc node.layer) 0 currentNodes
-      -- D3 skips first layer in left-to-right, last layer in right-to-left
-      layerIndices =
-        if ascending then Array.range 1 maxLayer -- Skip layer 0
-        else Array.reverse (Array.range 0 (maxLayer - 1)) -- Skip last layer
-
-      -- Process each layer in order
-      relaxed = foldl
-        ( \nodes layerIdx ->
-            relaxLayer nodes allLinks layerIdx padding ascending alpha beta
-        )
-        currentNodes
-        layerIndices
-    in
-      relaxed
+  -- (`Array.range 1 0` is [1, 0]: a chart of one column relaxes it, as
+  -- through 0.6.0)
+  relaxByLayer :: Boolean -> Number -> Number -> Positions -> Positions
+  relaxByLayer ascending alpha beta positions =
+    foldl (\ps layerIdx -> relaxLayer ascending alpha beta layerIdx ps) positions layerIndices
+    where
+    layerIndices =
+      if ascending then Array.range 1 maxLayer -- Skip layer 0
+      else Array.reverse (Array.range 0 (maxLayer - 1)) -- Skip last layer
 
   -- Relax a single layer, with alpha controlling how much to move toward weighted center
   -- ascending tells us if we're going left-to-right (true) or right-to-left (false)
   -- KEY: D3 processes nodes ONE AT A TIME, updating positions immediately
-  relaxLayer :: Array SankeyNode -> Array SankeyLink -> Int -> Number -> Boolean -> Number -> Number -> Array SankeyNode
-  relaxLayer currentNodes allLinks layerIdx padding ascending alpha beta =
+  relaxLayer :: Boolean -> Number -> Number -> Int -> Positions -> Positions
+  relaxLayer ascending alpha beta layerIdx positions =
     let
-      -- Get node indices in this layer, SORTED BY Y0 (D3 processes in y0 order from previous iteration)
-      layerNodes = filter (\n -> n.layer == layerIdx) currentNodes
-      sortedLayerNodes = Array.sortBy order layerNodes
-      layerNodeIndices = map _.index sortedLayerNodes
+      members = fromMaybe [] (columns !! layerIdx)
+      -- D3 processes the column in y0 order from the previous iteration
+      inOrder = map _.index (Array.sortBy order (current positions members))
 
-      -- Process each node one at a time, updating the array immediately (D3's approach)
-      nodesAfterRelax = foldl
-        ( \nodes nodeIdx ->
-            case find (\n -> n.index == nodeIdx) nodes of
-              Nothing -> nodes
-              Just node ->
-                let
-                  -- Calculate weighted position based on CURRENT positions of all nodes
-                  -- D3: relaxLeftToRight (ascending) looks at INCOMING links, uses targetTop
-                  -- D3: relaxRightToLeft (descending) looks at OUTGOING links, uses sourceTop
-                  weightedY =
-                    if ascending then calculateWeightedFromSources node nodes allLinks padding
-                    else calculateWeightedFromTargets node nodes allLinks padding
-                  -- D3 formula: dy = (y / w - node.y0) * alpha
-                  dy = (weightedY - node.y0) * alpha
-                  newY0 = node.y0 + dy
-                  newY1 = node.y1 + dy
-                  updatedNode = node { y0 = newY0, y1 = newY1 }
-                in
-                  -- Update this node immediately so next node sees the change
-                  map (\n -> if n.index == nodeIdx then updatedNode else n) nodes
+      -- Process each node one at a time, so the next node sees the change
+      afterRelax = foldl
+        ( \ps nodeIdx -> case Map.lookup nodeIdx ps of
+            Nothing -> ps
+            Just node ->
+              let
+                -- D3: relaxLeftToRight (ascending) looks at INCOMING links, uses sourceTop
+                -- D3: relaxRightToLeft (descending) looks at OUTGOING links, uses targetTop
+                weightedY =
+                  if ascending then weightedFromSources node ps
+                  else weightedFromTargets node ps
+                -- D3 formula: dy = (y / w - node.y0) * alpha
+                dy = (weightedY - node.y0) * alpha
+              in
+                Map.insert nodeIdx (node { y0 = node.y0 + dy, y1 = node.y1 + dy }) ps
         )
-        currentNodes
-        layerNodeIndices
+        positions
+        inOrder
 
-      -- Get the updated layer nodes for sorting and collision resolution
-      layerNodesUpdated = filter (\n -> n.layer == layerIdx) nodesAfterRelax
-
-      -- Sort by y0 position (D3's ascendingBreadth)
-      sorted = Array.sortBy order layerNodesUpdated
-
-      -- Wrap for collision resolution
-      sortedWithTarget = map (\node -> { node, targetY: node.y0 }) sorted
-
-      -- Resolve overlaps - D3 uses beta for dampening
-      resolved = resolveCollisions sortedWithTarget padding y0 y1 beta
+      -- Sort by y0 position (D3's ascendingBreadth), then resolve overlaps
+      resolved = resolveCollisions (Array.sortBy order (current afterRelax members)) padding y0 y1 beta
     in
-      -- Update the main nodes array with resolved positions
-      updateNodes nodesAfterRelax resolved
+      foldl (\ps node -> Map.insert node.index node ps) afterRelax resolved
+
+  -- A node's links, ordered by where the node at their other end stands
+  -- (ties by link index, as D3's ascendingSourceBreadth and
+  -- ascendingTargetBreadth)
+  byBreadth :: (SankeyLink -> NodeID) -> Positions -> Array SankeyLink -> Array SankeyLink
+  byBreadth end positions = sortByBreadth (\link -> _.y0 <$> Map.lookup (end link) positions)
+
+  outOf :: NodeID -> Array SankeyLink
+  outOf id = fromMaybe [] (Map.lookup id outgoing)
+
+  inOf :: NodeID -> Array SankeyLink
+  inOf id = fromMaybe [] (Map.lookup id incoming)
 
   -- Calculate weighted y-position based on OUTGOING links (targets)
   -- Used in relaxRightToLeft - D3 uses targetTop for this pass
   -- D3 sankey.js:268-289
-  calculateWeightedFromTargets :: SankeyNode -> Array SankeyNode -> Array SankeyLink -> Number -> Number
-  calculateWeightedFromTargets node allNodes allLinks padding =
+  weightedFromTargets :: SankeyNode -> Positions -> Number
+  weightedFromTargets node positions =
     let
-      -- Get outgoing links sorted by target y position (with tie-breaker by link index)
-      outgoingLinks = filter (\l -> l.sourceIndex == node.index) allLinks
-      sortedLinks = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.targetIndex) allNodes, find (\n -> n.index == b.targetIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        outgoingLinks
-
-      -- Calculate weighted sum using targetTop positioning
-      -- For each outgoing link, calculate ideal position based on where target is
+      -- outgoing links sorted by target y position (with tie-breaker by link index)
+      sourceOutgoing = byBreadth _.targetIndex positions (outOf node.index)
       result = foldl
-        ( \acc link ->
-            case find (\n -> n.index == link.targetIndex) allNodes of
-              Just targetNode ->
-                let
-                  -- D3's targetTop: where should source be based on target position
-                  layerDist = toNumber (targetNode.layer - node.layer)
-                  v = link.value * max 1.0 layerDist
-                  -- targetTop(source, target) - calculate ideal y for source based on target
-                  idealY = targetTop node targetNode sortedLinks allNodes allLinks padding
-                in
-                  { sum: acc.sum + idealY * v, totalWeight: acc.totalWeight + v }
-              Nothing -> acc
+        ( \acc link -> case Map.lookup link.targetIndex positions of
+            Just targetNode ->
+              let
+                layerDist = toNumber (targetNode.layer - node.layer)
+                v = link.value * max 1.0 layerDist
+                -- targetTop(source, target) - calculate ideal y for source based on target
+                idealY = targetTop node targetNode sourceOutgoing positions
+              in
+                { sum: acc.sum + idealY * v, totalWeight: acc.totalWeight + v }
+            Nothing -> acc
         )
         { sum: 0.0, totalWeight: 0.0 }
-        sortedLinks
+        sourceOutgoing
     in
       if result.totalWeight > 0.0 then result.sum / result.totalWeight
       else node.y0
@@ -683,75 +719,50 @@ relaxation nodes links config padding y0 y1 =
   -- Calculate weighted y-position based on INCOMING links (sources)
   -- Used in relaxLeftToRight - D3 uses sourceTop for this pass
   -- D3 sankey.js:245-266
-  calculateWeightedFromSources :: SankeyNode -> Array SankeyNode -> Array SankeyLink -> Number -> Number
-  calculateWeightedFromSources node allNodes allLinks padding =
+  weightedFromSources :: SankeyNode -> Positions -> Number
+  weightedFromSources node positions =
     let
-      -- Get incoming links sorted by source y position (with tie-breaker by link index)
-      incomingLinks = filter (\l -> l.targetIndex == node.index) allLinks
-      sortedLinks = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.sourceIndex) allNodes, find (\n -> n.index == b.sourceIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        incomingLinks
-
-      -- Calculate weighted sum using sourceTop positioning
-      -- For each incoming link, calculate ideal position based on where source is
+      -- incoming links sorted by source y position (with tie-breaker by link index)
+      targetIncoming = byBreadth _.sourceIndex positions (inOf node.index)
       result = foldl
-        ( \acc link ->
-            case find (\n -> n.index == link.sourceIndex) allNodes of
-              Just sourceNode ->
-                let
-                  layerDist = toNumber (node.layer - sourceNode.layer)
-                  v = link.value * max 1.0 layerDist
-                  -- sourceTop(source, target) - calculate ideal y for target based on source
-                  idealY = sourceTop sourceNode node sortedLinks allNodes allLinks padding
-                in
-                  { sum: acc.sum + idealY * v, totalWeight: acc.totalWeight + v }
-              Nothing -> acc
+        ( \acc link -> case Map.lookup link.sourceIndex positions of
+            Just sourceNode ->
+              let
+                layerDist = toNumber (node.layer - sourceNode.layer)
+                v = link.value * max 1.0 layerDist
+                -- sourceTop(source, target) - calculate ideal y for target based on source
+                idealY = sourceTop sourceNode node targetIncoming positions
+              in
+                { sum: acc.sum + idealY * v, totalWeight: acc.totalWeight + v }
+            Nothing -> acc
         )
         { sum: 0.0, totalWeight: 0.0 }
-        sortedLinks
+        targetIncoming
     in
       if result.totalWeight > 0.0 then result.sum / result.totalWeight
       else node.y0
 
   -- D3's targetTop: Calculate ideal source.y0 based on target position
   -- Used in relaxRightToLeft: sources are positioned based on their targets
-  -- D3 formula: starts from target.y0, adjusts for link stacking at both ends
-  targetTop :: SankeyNode -> SankeyNode -> Array SankeyLink -> Array SankeyNode -> Array SankeyLink -> Number -> Number
-  targetTop source target _sortedSourceLinks allNodes allLinks py =
+  -- D3 formula: starts from target.y0, adjusts for link stacking at both ends.
+  -- `sourceOutgoing`: the source's outgoing links, by target breadth.
+  targetTop :: SankeyNode -> SankeyNode -> Array SankeyLink -> Positions -> Number
+  targetTop source target sourceOutgoing positions =
     let
-      -- Get all incoming links to target, sorted by source y (with tie-breaker by link index)
-      targetIncoming = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.sourceIndex) allNodes, find (\n -> n.index == b.sourceIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        (filter (\l -> l.targetIndex == target.index) allLinks)
-
-      -- Get all outgoing links from source, sorted by target y (with tie-breaker by link index)
-      sourceOutgoing = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.targetIndex) allNodes, find (\n -> n.index == b.targetIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        (filter (\l -> l.sourceIndex == source.index) allLinks)
+      -- all incoming links to target, sorted by source y (with tie-breaker by link index)
+      targetIncoming = byBreadth _.sourceIndex positions (inOf target.index)
 
       numTargetLinks = toNumber (Array.length targetIncoming)
 
       -- Start position: target.y0 offset for centering links at target
-      startY = target.y0 - (numTargetLinks - 1.0) * py / 2.0
+      startY = target.y0 - (numTargetLinks - 1.0) * padding / 2.0
 
       -- Sum widths of links before this source-target link at target
       yAtTarget = foldl
         ( \acc link ->
             if acc.found then acc
             else if link.sourceIndex == source.index then acc { found = true }
-            else { y: acc.y + link.width + py, found: false }
+            else { y: acc.y + link.width + padding, found: false }
         )
         { y: startY, found: false }
         targetIncoming
@@ -770,39 +781,25 @@ relaxation nodes links config padding y0 y1 =
 
   -- D3's sourceTop: Calculate ideal target.y0 based on source position
   -- Used in relaxLeftToRight: targets are positioned based on their sources
-  -- D3 formula: starts from source.y0, adjusts for link stacking at both ends
-  sourceTop :: SankeyNode -> SankeyNode -> Array SankeyLink -> Array SankeyNode -> Array SankeyLink -> Number -> Number
-  sourceTop source target _sortedTargetLinks allNodes allLinks py =
+  -- D3 formula: starts from source.y0, adjusts for link stacking at both ends.
+  -- `targetIncoming`: the target's incoming links, by source breadth.
+  sourceTop :: SankeyNode -> SankeyNode -> Array SankeyLink -> Positions -> Number
+  sourceTop source target targetIncoming positions =
     let
-      -- Get all outgoing links from source, sorted by target y (with tie-breaker by link index)
-      sourceOutgoing = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.targetIndex) allNodes, find (\n -> n.index == b.targetIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        (filter (\l -> l.sourceIndex == source.index) allLinks)
-
-      -- Get all incoming links to target, sorted by source y (with tie-breaker by link index)
-      targetIncoming = Array.sortBy
-        ( \a b ->
-            case find (\n -> n.index == a.sourceIndex) allNodes, find (\n -> n.index == b.sourceIndex) allNodes of
-              Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-              _, _ -> compare a.index b.index
-        )
-        (filter (\l -> l.targetIndex == target.index) allLinks)
+      -- all outgoing links from source, sorted by target y (with tie-breaker by link index)
+      sourceOutgoing = byBreadth _.targetIndex positions (outOf source.index)
 
       numSourceLinks = toNumber (Array.length sourceOutgoing)
 
       -- Start position: source.y0 offset for centering links at source
-      startY = source.y0 - (numSourceLinks - 1.0) * py / 2.0
+      startY = source.y0 - (numSourceLinks - 1.0) * padding / 2.0
 
       -- Sum widths of links before this source-target link at source
       yAtSource = foldl
         ( \acc link ->
             if acc.found then acc
             else if link.targetIndex == target.index then acc { found = true }
-            else { y: acc.y + link.width + py, found: false }
+            else { y: acc.y + link.width + padding, found: false }
         )
         { y: startY, found: false }
         sourceOutgoing
@@ -819,117 +816,75 @@ relaxation nodes links config padding y0 y1 =
     in
       yFinal.y
 
-  -- Resolve collisions by pushing overlapping nodes apart
-  -- D3 approach: start from MIDDLE, push outward in both directions
-  -- This preserves the relative positions better than starting from edges
-  -- beta parameter dampens collision resolution (starts low, increases over iterations)
-  resolveCollisions :: Array { node :: SankeyNode, targetY :: Number } -> Number -> Number -> Number -> Number -> Array { node :: SankeyNode, targetY :: Number }
-  resolveCollisions sorted padding yMin yMax beta =
-    if Array.null sorted then sorted
-    else
-      let
-        n = Array.length sorted
-        middleIdx = n / 2 -- Integer division via /
+-- | Resolve collisions by pushing overlapping nodes apart, the nodes of one
+-- | column in order. D3 approach: start from MIDDLE, push outward in both
+-- | directions. This preserves the relative positions better than starting
+-- | from edges. beta dampens collision resolution (starts low, increases
+-- | over iterations).
+resolveCollisions :: Array SankeyNode -> Number -> Number -> Number -> Number -> Array SankeyNode
+resolveCollisions sorted padding yMin yMax beta = case sorted !! middleIdx of
+  Nothing -> sorted
+  Just middle ->
+    sorted
+      -- Phase 1: push nodes UP from the middle, from just above its top
+      # upFrom (middleIdx - 1) (middle.y0 - padding)
+      -- Phase 2: push nodes DOWN from the middle, from just below its bottom
+      # downFrom (middleIdx + 1) (middle.y1 + padding)
+      -- Phase 3: clamp to bounds - push up from bottom edge
+      # upFrom (n - 1) yMax
+      -- Phase 4: clamp to bounds - push down from top edge
+      # downFrom 0 yMin
+  where
+  n = Array.length sorted
+  middleIdx = n / 2
 
-        -- Get the middle node as the anchor point
-        middleNode = sorted !! middleIdx
+  -- Push overlapping nodes UP, from `start` down to the first; those below
+  -- `start` are left alone (D3 multiplies the displacement by beta)
+  upFrom :: Int -> Number -> Array SankeyNode -> Array SankeyNode
+  upFrom start y nodes
+    | start < 0 || start >= Array.length nodes = nodes
+    | otherwise = (mapAccumR pushUp y (take (start + 1) nodes)).value <> drop (start + 1) nodes
 
-        -- Phase 1: Push nodes UP from middle-1 down to 0 (resolveCollisionsBottomToTop)
-        -- Starting y is the top of the middle node minus padding
-        startYUp = case middleNode of
-          Just m -> m.node.y0 - padding
-          Nothing -> yMax
-
-        pushedUp = resolveCollisionsBottomToTop sorted (middleIdx - 1) startYUp padding beta
-
-        -- Phase 2: Push nodes DOWN from middle+1 to end (resolveCollisionsTopToBottom)
-        -- Starting y is the bottom of the middle node plus padding
-        startYDown = case middleNode of
-          Just m -> m.node.y1 + padding
-          Nothing -> yMin
-
-        pushedUpAndDown = resolveCollisionsTopToBottom pushedUp (middleIdx + 1) startYDown padding beta
-
-        -- Phase 3: Clamp to bounds - push up from bottom edge
-        clampedBottom = resolveCollisionsBottomToTop pushedUpAndDown (n - 1) yMax padding beta
-
-        -- Phase 4: Clamp to bounds - push down from top edge
-        clampedTop = resolveCollisionsTopToBottom clampedBottom 0 yMin padding beta
-      in
-        clampedTop
-
-  -- Push overlapping nodes UP (from index i down to 0)
-  -- beta dampens the displacement (starts low, increases over iterations)
-  resolveCollisionsBottomToTop :: Array { node :: SankeyNode, targetY :: Number } -> Int -> Number -> Number -> Number -> Array { node :: SankeyNode, targetY :: Number }
-  resolveCollisionsBottomToTop nodes startIdx targetY padding beta =
-    if startIdx < 0 then nodes
-    else
-      let
-        go :: Int -> Number -> Array { node :: SankeyNode, targetY :: Number } -> Array { node :: SankeyNode, targetY :: Number }
-        go idx y currentNodes =
-          if idx < 0 then currentNodes
-          else case currentNodes !! idx of
-            Nothing -> currentNodes
-            Just item ->
-              let
-                -- Calculate how much to push up (D3 multiplies by alpha/beta)
-                dy = (item.node.y1 - y) * beta
-                updated =
-                  if dy > epsilon then
-                    let
-                      newNode = item.node { y0 = item.node.y0 - dy, y1 = item.node.y1 - dy }
-                    in
-                      fromMaybe currentNodes (Array.updateAt idx { node: newNode, targetY: item.targetY } currentNodes)
-                  else currentNodes
-                newY = case updated !! idx of
-                  Just n -> n.node.y0 - padding
-                  Nothing -> y
-              in
-                go (idx - 1) newY updated
-      in
-        go startIdx targetY nodes
-
-  -- Push overlapping nodes DOWN (from index i up to end)
-  -- beta dampens the displacement (starts low, increases over iterations)
-  resolveCollisionsTopToBottom :: Array { node :: SankeyNode, targetY :: Number } -> Int -> Number -> Number -> Number -> Array { node :: SankeyNode, targetY :: Number }
-  resolveCollisionsTopToBottom nodes startIdx targetY padding beta =
+  pushUp below node =
     let
-      n = Array.length nodes
-
-      go :: Int -> Number -> Array { node :: SankeyNode, targetY :: Number } -> Array { node :: SankeyNode, targetY :: Number }
-      go idx y currentNodes =
-        if idx >= n then currentNodes
-        else case currentNodes !! idx of
-          Nothing -> currentNodes
-          Just item ->
-            let
-              -- Calculate how much to push down (D3 multiplies by alpha/beta)
-              dy = (y - item.node.y0) * beta
-              updated =
-                if dy > epsilon then
-                  let
-                    newNode = item.node { y0 = item.node.y0 + dy, y1 = item.node.y1 + dy }
-                  in
-                    fromMaybe currentNodes (Array.updateAt idx { node: newNode, targetY: item.targetY } currentNodes)
-                else currentNodes
-              newY = case updated !! idx of
-                Just n' -> n'.node.y1 + padding
-                Nothing -> y
-            in
-              go (idx + 1) newY updated
+      dy = (node.y1 - below) * beta
+      moved = if dy > epsilon then node { y0 = node.y0 - dy, y1 = node.y1 - dy } else node
     in
-      go startIdx targetY nodes
+      { accum: moved.y0 - padding, value: moved }
 
-  -- Update nodes array with new positions
-  updateNodes :: Array SankeyNode -> Array { node :: SankeyNode, targetY :: Number } -> Array SankeyNode
-  updateNodes allNodes updated =
-    map
-      ( \node ->
-          case find (\u -> u.node.index == node.index) updated of
-            Just u -> u.node
-            Nothing -> node
-      )
-      allNodes
+  -- Push overlapping nodes DOWN, from `start` to the last
+  downFrom :: Int -> Number -> Array SankeyNode -> Array SankeyNode
+  downFrom start y nodes
+    | start < 0 || start >= Array.length nodes = nodes
+    | otherwise = take start nodes <> (mapAccumL pushDown y (drop start nodes)).value
+
+  pushDown above node =
+    let
+      dy = (above - node.y0) * beta
+      moved = if dy > epsilon then node { y0 = node.y0 + dy, y1 = node.y1 + dy } else node
+    in
+      { accum: moved.y1 + padding, value: moved }
+
+-- | Links ordered by where the node at one end stands (`breadth`: its top,
+-- | if it is placed), ties and unplaced ends by link index, as D3's
+-- | ascendingSourceBreadth and ascendingTargetBreadth. Each end is looked
+-- | up once, not once a comparison.
+sortByBreadth :: (SankeyLink -> Maybe Number) -> Array SankeyLink -> Array SankeyLink
+sortByBreadth breadth links = map _.link $ Array.sortBy order (links <#> \link -> { link, at: breadth link })
+  where
+  order a b = case a.at, b.at of
+    Just ya, Just yb -> compare ya yb <> compare a.link.index b.link.index
+    _, _ -> compare a.link.index b.link.index
+
+-- | Where each node stands, by its index.
+type Positions = Map NodeID SankeyNode
+
+positionsOf :: Array SankeyNode -> Positions
+positionsOf nodes = Map.fromFoldable (nodes <#> \node -> Tuple node.index node)
+
+-- | Links by one of their ends, each node's in the order given.
+linksBy :: (SankeyLink -> NodeID) -> Array SankeyLink -> Map NodeID (Array SankeyLink)
+linksBy end = foldl (\acc link -> Map.insertWith (<>) (end link) [ link ] acc) Map.empty
 
 -- ============================================================================
 -- Step 7: computeLinkBreadths - Link y positions
@@ -951,116 +906,34 @@ computeLinkBreadths = do
 
   modify_ _ { sankeyLinks = linksWithY }
   where
-  -- Calculate global ky (same as in initializeNodeBreadths)
-  calculateGlobalKy :: Array SankeyNode -> Number -> Number -> Number -> Number
-  calculateGlobalKy nodes y0 y1 padding =
-    let
-      maxLayer = foldl (\acc node -> max acc node.layer) 0 nodes
-      layers = map (\layerIdx -> filter (\node -> node.layer == layerIdx) nodes) (Array.range 0 maxLayer)
-
-      scaleForLayer layerNodes =
-        let
-          totalValue = foldl (\sum node -> sum + node.value) 0.0 layerNodes
-          numNodes = toNumber (length layerNodes)
-          availableHeight = (y1 - y0) - (numNodes - 1.0) * padding
-        in
-          if totalValue > 0.0 then availableHeight / totalValue else 1.0
-
-      scales = map scaleForLayer layers
-      nonEmptyScales = filter (\s -> s > 0.0) scales
-    in
-      -- Use minimum scale to ensure all nodes fit (don't start with 1.0!)
-      case Array.head nonEmptyScales of
-        Just firstScale -> foldl min firstScale nonEmptyScales
-        Nothing -> 1.0 -- Fallback if no valid scales
-
-  -- Calculate y0 and y1 for each link based on node positions
+  -- Calculate y0 and y1 for each link based on node positions: each node's
+  -- links stacked down its side from its top, ordered by where the node at
+  -- the other end stands (ties by link index, as D3's ascendingTargetBreadth
+  -- and ascendingSourceBreadth), so as to cross as little as may be
   calculateLinkYPositions :: Array SankeyNode -> Array SankeyLink -> Array SankeyLink
   calculateLinkYPositions nodes links =
-    let
-      -- Step 1: Set y0 for each link based on its source node
-      linksWithY0 = foldl
-        ( \currentLinks node ->
-            let
-              -- Get outgoing links from this node
-              outgoingLinks = filter (\link -> link.sourceIndex == node.index) currentLinks
-              -- Sort by target node's y position to minimize crossings
-              -- Tie-breaker: use link index (matches D3's ascendingTargetBreadth)
-              sorted = Array.sortBy
-                ( \a b ->
-                    case find (\n -> n.index == a.targetIndex) nodes, find (\n -> n.index == b.targetIndex) nodes of
-                      Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-                      _, _ -> compare a.index b.index
-                )
-                outgoingLinks
-              -- Calculate cumulative y positions
-              withY0 = foldl
-                ( \acc link ->
-                    let
-                      y = acc.y + link.width / 2.0 -- center of the link ribbon
-                      updated = link { y0 = y }
-                    in
-                      { y: acc.y + link.width
-                      , links: Array.snoc acc.links updated
-                      }
-                )
-                { y: node.y0, links: [] }
-                sorted
-            in
-              -- Update these links in the main array
-              map
-                ( \link ->
-                    case find (\l -> l.index == link.index) withY0.links of
-                      Just updatedLink -> updatedLink
-                      Nothing -> link
-                )
-                currentLinks
-        )
-        links
-        nodes
+    links <#> \link -> link
+      { y0 = fromMaybe link.y0 (Map.lookup link.index y0s)
+      , y1 = fromMaybe link.y1 (Map.lookup link.index y1s)
+      }
+    where
+    positions = positionsOf nodes
+    outgoing = linksBy _.sourceIndex links
+    incoming = linksBy _.targetIndex links
 
-      -- Step 2: Set y1 for each link based on its target node
-      linksWithY1 = foldl
-        ( \currentLinks node ->
-            let
-              -- Get incoming links to this node
-              incomingLinks = filter (\link -> link.targetIndex == node.index) currentLinks
-              -- Sort by source node's y position to minimize crossings
-              -- Tie-breaker: use link index (matches D3's ascendingSourceBreadth)
-              sorted = Array.sortBy
-                ( \a b ->
-                    case find (\n -> n.index == a.sourceIndex) nodes, find (\n -> n.index == b.sourceIndex) nodes of
-                      Just na, Just nb -> compare na.y0 nb.y0 <> compare a.index b.index
-                      _, _ -> compare a.index b.index
-                )
-                incomingLinks
-              -- Calculate cumulative y positions
-              withY1 = foldl
-                ( \acc link ->
-                    let
-                      y = acc.y + link.width / 2.0 -- center of the link ribbon
-                      updated = link { y1 = y }
-                    in
-                      { y: acc.y + link.width
-                      , links: Array.snoc acc.links updated
-                      }
-                )
-                { y: node.y0, links: [] }
-                sorted
-            in
-              -- Update these links in the main array
-              map
-                ( \link ->
-                    case find (\l -> l.index == link.index) withY1.links of
-                      Just updatedLink -> updatedLink
-                      Nothing -> link
-                )
-                currentLinks
-        )
-        linksWithY0
-        nodes
-    in
-      linksWithY1
+    y0s = foldl (\acc node -> stack _.targetIndex node (fromMaybe [] (Map.lookup node.index outgoing)) acc) Map.empty nodes
+    y1s = foldl (\acc node -> stack _.sourceIndex node (fromMaybe [] (Map.lookup node.index incoming)) acc) Map.empty nodes
+
+    -- the centre of each link, stacked from the node's top
+    stack :: (SankeyLink -> NodeID) -> SankeyNode -> Array SankeyLink -> Map LinkID Number -> Map LinkID Number
+    stack end node side centres =
+      ( foldl
+          (\acc link -> { y: acc.y + link.width, centres: Map.insert link.index (acc.y + link.width / 2.0) acc.centres })
+          { y: node.y0, centres }
+          (byEnd end side)
+      ).centres
+
+    byEnd end = sortByBreadth (\link -> _.y0 <$> Map.lookup (end link) positions)
 
 -- ============================================================================
 -- Step 7.5: Compute back-edge link widths
@@ -1081,27 +954,32 @@ computeBackEdgeBreadths = do
   let ky = calculateGlobalKy model.sankeyNodes config.extent.y0 config.extent.y1 config.nodePadding
   let widened = sortBy (\a b -> compare a.index b.index) (map (\link -> link { width = link.value * ky }) model.backEdgeLinks)
   let
-    forwardOut node = foldl (\acc link -> if link.sourceIndex == node then acc + link.width else acc) 0.0 model.sankeyLinks
-    forwardIn node = foldl (\acc link -> if link.targetIndex == node then acc + link.width else acc) 0.0 model.sankeyLinks
-    top node = maybe 0.0 _.y0 (find (\n -> n.index == node) model.sankeyNodes)
+    -- the forward links' widths on each side of each node, summed in link order
+    forwardOuts = foldl (\acc link -> Map.insertWith (+) link.sourceIndex link.width acc) Map.empty model.sankeyLinks
+    forwardIns = foldl (\acc link -> Map.insertWith (+) link.targetIndex link.width acc) Map.empty model.sankeyLinks
+    forwardOut node = fromMaybe 0.0 (Map.lookup node forwardOuts)
+    forwardIn node = fromMaybe 0.0 (Map.lookup node forwardIns)
+    tops = Map.fromFoldable (model.sankeyNodes <#> \n -> Tuple n.index n.y0)
+    top node = fromMaybe 0.0 (Map.lookup node tops)
     stood = foldl
       ( \acc link ->
           let
             leftBefore = fromMaybe 0.0 (Map.lookup link.sourceIndex acc.out)
             enteredBefore = fromMaybe 0.0 (Map.lookup link.targetIndex acc.into)
           in
-            { links: snoc acc.links link
+            { links: Map.insert link.index link
                 { y0 = top link.sourceIndex + forwardOut link.sourceIndex + leftBefore + link.width / 2.0
                 , y1 = top link.targetIndex + forwardIn link.targetIndex + enteredBefore + link.width / 2.0
                 }
+                acc.links
             , out: Map.insertWith (+) link.sourceIndex link.width acc.out
             , into: Map.insertWith (+) link.targetIndex link.width acc.into
             }
       )
-      { links: [], out: Map.empty, into: Map.empty }
+      { links: Map.empty, out: Map.empty, into: Map.empty }
       widened
   -- in the order they were set aside in, as before
-  let placed = map (\link -> fromMaybe link (find (\l -> l.index == link.index) stood.links)) model.backEdgeLinks
+  let placed = map (\link -> fromMaybe link (Map.lookup link.index stood.links)) model.backEdgeLinks
   modify_ _ { backEdgeLinks = placed }
 
 -- ============================================================================
@@ -1126,7 +1004,7 @@ classifyBackEdges nodes backLinks =
             tgtLayer = fromMaybe (-1) $ M.lookup link.targetIndex nodeLayerMap
         in srcLayer == maxLayer && tgtLayer == 0
 
-      { yes: endCycles, no: interiorCycles } = partitionArray isEndCyclic backLinks
+      { yes: endCycles, no: interiorCycles } = Array.partition isEndCyclic backLinks
 
       topology = case Array.null endCycles, Array.null interiorCycles of
         true, true -> Acyclic
@@ -1168,19 +1046,16 @@ assignColors = do
 
   -- Helper function to assign link color based on mode
   let
-    assignLinkColor :: Array SankeyNode -> LinkColorMode -> SankeyLink -> SankeyLink
-    assignLinkColor nodes mode link =
+    colorOf :: Map NodeID String
+    colorOf = Map.fromFoldable (nodesWithColor <#> \n -> Tuple n.index n.color)
+
+    assignLinkColor :: LinkColorMode -> SankeyLink -> SankeyLink
+    assignLinkColor mode link =
       case mode of
         SourceColor ->
-          let
-            sourceNode = find (\n -> n.index == link.sourceIndex) nodes
-          in
-            link { color = maybe "#999" (\n -> n.color) sourceNode }
+          link { color = fromMaybe "#999" (Map.lookup link.sourceIndex colorOf) }
         TargetColor ->
-          let
-            targetNode = find (\n -> n.index == link.targetIndex) nodes
-          in
-            link { color = maybe "#999" (\n -> n.color) targetNode }
+          link { color = fromMaybe "#999" (Map.lookup link.targetIndex colorOf) }
         SourceTargetGradient ->
           let (LinkID idx) = link.index
           in link { color = "url(#sankey-gradient-" <> show idx <> ")" }
@@ -1188,7 +1063,7 @@ assignColors = do
           link { color = c }
 
   -- Assign colors to forward links and back-edge links
-  let linksWithColor = map (assignLinkColor nodesWithColor config.linkColorMode) model.sankeyLinks
-  let backLinksWithColor = map (assignLinkColor nodesWithColor config.linkColorMode) model.backEdgeLinks
+  let linksWithColor = map (assignLinkColor config.linkColorMode) model.sankeyLinks
+  let backLinksWithColor = map (assignLinkColor config.linkColorMode) model.backEdgeLinks
 
   modify_ _ { sankeyNodes = nodesWithColor, sankeyLinks = linksWithColor, backEdgeLinks = backLinksWithColor }

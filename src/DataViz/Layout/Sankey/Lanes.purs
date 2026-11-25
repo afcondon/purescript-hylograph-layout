@@ -33,17 +33,17 @@ module DataViz.Layout.Sankey.Lanes
 
 import Prelude
 
-import Data.Array (catMaybes, concat, drop, filter, findIndex, foldl, head, index, last, length, mapMaybe, mapWithIndex, range, reverse, zipWith)
+import Data.Array (catMaybes, concat, drop, filter, foldl, head, index, last, length, mapMaybe, mapWithIndex, range, reverse, zipWith)
 import Data.Int as Int
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isNothing)
+import Data.Maybe (Maybe(..), fromMaybe, isNothing)
 import Data.Number.Format (toString)
 import Data.Tuple (Tuple(..))
 import Data.String (Pattern(..), split, stripPrefix)
 import DataViz.Layout.Sankey.BackEdge (BackEdge, backEdgesAmong)
-import DataViz.Layout.Sankey.Compute (Scale, computeLayoutWithConfig, configAtScale)
+import DataViz.Layout.Sankey.Compute (Scale, computeLayoutAtScale, computeLayoutWithConfig)
 import DataViz.Layout.Sankey.Path (findNode)
-import DataViz.Layout.Sankey.Types (CycleAnalysis, LinkCSVRow, LinkID(..), SankeyConfig, SankeyLink, SankeyNode)
+import DataViz.Layout.Sankey.Types (CycleAnalysis, LinkCSVRow, LinkID(..), SankeyConfig, SankeyLayoutResult, SankeyLink, SankeyNode)
 
 -- | One input link, as drawn: its segments in order, from its source through
 -- | its waypoints (if any) to its target. `index` is its place in the input.
@@ -85,7 +85,7 @@ computeLayoutWithLanes
   -> Array LinkCSVRow
   -> SankeyConfig
   -> LaneLayout
-computeLayoutWithLanes = lanesFitting (\_ config -> config)
+computeLayoutWithLanes = lanesFitting computeLayoutWithConfig
 
 -- | The same, at a scale the caller fixes: `config.extent` gives only the
 -- | top left corner, and the chart is as wide and as tall as the scale makes
@@ -96,17 +96,18 @@ computeLayoutWithLanesAtScale
   -> Array LinkCSVRow
   -> SankeyConfig
   -> LaneLayout
-computeLayoutWithLanesAtScale scale = lanesFitting (configAtScale scale)
+computeLayoutWithLanesAtScale scale = lanesFitting (computeLayoutAtScale scale)
 
--- | `fit` settles the extent of the second pass, given its rows (with the
--- | waypoints in) and its configuration (with every column held).
+-- | `layout` lays out the second pass, given its rows (with the waypoints
+-- | in) and its configuration (with every column held): at the extent
+-- | given, or at a scale.
 lanesFitting
-  :: (Array LinkCSVRow -> SankeyConfig -> SankeyConfig)
+  :: (Array LinkCSVRow -> SankeyConfig -> SankeyLayoutResult)
   -> (Int -> LinkCSVRow -> Boolean)
   -> Array LinkCSVRow
   -> SankeyConfig
   -> LaneLayout
-lanesFitting fit wants rows config =
+lanesFitting layout wants rows config =
   { nodes: filter (isNothing <<< laneOf <<< _.name) laid.nodes
   , waypoints: filter (not <<< isNothing <<< laneOf <<< _.name) laid.nodes
   , routes
@@ -130,7 +131,7 @@ lanesFitting fit wants rows config =
         Just w -> Just w.layer
         Nothing -> Map.lookup name layers
     }
-  laid = computeLayoutWithConfig segRows (fit segRows held)
+  laid = layout segRows held
 
   -- a link set aside in the second pass is numbered as a segment; say
   -- which of the caller's rows it is, and by that row's names
@@ -143,10 +144,12 @@ lanesFitting fit wants rows config =
   routes = mapWithIndex route rows
   route i _ =
     { index: i
-    , segments: catMaybes (map linkAt (positions i))
+    , segments: catMaybes (map linkAt (fromMaybe [] (Map.lookup i positions)))
     }
-  positions i = map _.k (filter (\x -> x.origin == i) (mapWithIndex (\k x -> { k, origin: x.origin }) segs))
-  linkAt k = findIndex (\l -> l.index == LinkID k) laid.links >>= index laid.links
+  -- each row's segments, in order
+  positions = foldl (\acc x -> Map.insertWith (<>) x.origin [ x.k ] acc) Map.empty (mapWithIndex (\k x -> { k, origin: x.origin }) segs)
+  linksByIndex = Map.fromFoldable (map (\l -> Tuple l.index l) laid.links)
+  linkAt k = Map.lookup (LinkID k) linksByIndex
 
 -- | A route as one closed ribbon: the top edge forward through each segment
 -- | and across each waypoint, the bottom edge back. `nodes` must include the
