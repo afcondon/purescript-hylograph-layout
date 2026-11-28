@@ -198,8 +198,9 @@ turnsBack wire = case wire.course of
 
 type Extent = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
 
--- | `nodes`: in the order the links first name them (the Sankey's order).
--- | `wires`: in the order the links first join each pair. `worth`: what a
+-- | `nodes`: in the order of the Sankey's own `nodes` for the same rows, so
+-- | that what is given by a node's place there (a colour, say) is the same
+-- | in both pictures. `wires`: in the order the links first join each pair. `worth`: what a
 -- | unit is worth, to be said beside the picture. `extent`: the box around
 -- | everything, label room and the wires that turn back included.
 type AbacusLayout kind =
