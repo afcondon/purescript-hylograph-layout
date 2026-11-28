@@ -58,7 +58,7 @@ positioned = tree config myTree
 - `DataViz.Layout.Sankey.Lanes` - lanes for links that span more than one column
 - `DataViz.Layout.Sankey.BackEdge` - the links that close a cycle (a link from a node to itself among them): which they are, where they stand on their nodes, a route under the chart
 - `DataViz.Layout.Sankey.Whole` - the chart with its back-edges routed and the nodes no link mentions on a shelf; optionally at a fixed scale
-- `DataViz.Layout.Abacus` - the abacus diagram: nodes of counted units, wires, a unit's worth (types in `DataViz.Layout.Abacus.Types`)
+- `DataViz.Layout.Abacus` - the abacus diagram: nodes of counted units, wires and their lanes, a unit's worth (types in `DataViz.Layout.Abacus.Types`)
 - `DataViz.Layout.Chord` - Chord diagrams
 - `DataViz.Layout.Adjacency` - Adjacency matrix
 
@@ -78,10 +78,12 @@ laid = computeLayout links (defaultAbacusConfig worth)
 
 - **Input** - a Sankey's rows (`s`, `t`, `v`) with a `kind` on each: `kindedBy` adds one, `ofOneKind` when there is nothing to tell apart.
 - **A unit's worth** - `UnitWorth`, in the measure of the quantities. It is the reader's choice, as a map's scale is: `niceWorth` and `niceWorthFor` give a default, and a picture should say what it is.
-- **A node's units** - its total is the larger of what comes in and what goes out. A total of nothing is one `Empty` unit (draw it open); a total under one unit is one `Part` (draw it smaller); otherwise there are `round (total / worth)` units, all `Whole`, shared between the kinds by largest remainder, so that they add up and no kind is more than one unit from its true share.
+- **A node's units** - its total is the larger of what comes in and what goes out. A total of nothing is one `Empty` unit (draw it open); a total under one unit is one `Part` (draw it smaller); otherwise there are `round (total / worth)` units, all `Whole`, shared between the kinds by largest remainder, so that they add up and no kind is more than one unit from its share.
+- **A node's kinds** - `composition`. `IncomingScaled` (the default): the kinds of what comes in, each scaled by `total / incoming` so that they sum to the total (a scale of 1 unless more goes out than comes in); a node that nothing comes into has the kinds of what goes out. `IncomingAndArising`: what comes in at its own amounts, and whatever more goes out shared among the kinds of what goes out. `LargerSide`: the kinds of whichever side is larger.
 - **The grid** - `unitsPerLine` (ten), `unitSize`, `unitGap`, and `tally`: `TalliedBy { every: 5, gap: 2.0 }` sets the units in fives, across and down, so that many can still be counted.
 - **Columns and order** - the Sankey's own, from `config.sankey` (`alignment`, `nodeLayer`, `nodeSort` mean what they mean there). `nodeGap`, `layerGap`, `labelRoom` and `nodeMinWidth` leave room for names.
-- **Cycles** - a link the Sankey sets aside as a back-edge is a wire whose `course` is `TurningBack`, drawn under its two nodes. A link from a node to itself is no wire: its node has `returnsToItself`, to be drawn as a small mark.
+- **Lanes** - `lanes`, on by default (`WithLanes { gap }`, or `WithoutLanes`). A wire to the next column is `Onward`, side to side. A wire that passes over one or more columns is `Laned`: it has a place kept for it in each column it passes, between the nodes there (`DataViz.Layout.Sankey.Lanes` gives the waypoints), and goes through no node and no node's room for a name. `wireSegments` gives a wire's line piece by piece, `wirePath` as an SVG path.
+- **Cycles** - a link the Sankey sets aside as a back-edge is a wire whose `course` is `TurningBack`, drawn under its two nodes. A link from a node to itself is no wire: its node has `returnsToItself`, to be drawn as a small mark. A link of no quantity joins nothing: it is no wire, and from a node to itself it is no mark either.
 
 What a Sankey still does better: that what goes in comes out, seen at a glance in the widths; and how much went along each path. A wire here says only that two nodes are joined.
 
