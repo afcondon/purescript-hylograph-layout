@@ -29,6 +29,7 @@ spago install hylograph-layout
 ### Graph Layouts
 
 - **Sankey** - Flow diagram layout, d3-sankey's algorithm; a graph with cycles has the links that close them set aside as back-edges (depth-first, in the order the rows name the nodes) and routed under the chart. Beyond D3: a column by node, a fixed order within columns, a least height by node, a fixed scale. Hundreds of links with lanes lay out in well under a second.
+- **Abacus** - A flow drawn with counted units where a Sankey has ribbons of a width: each node is a grid of equal units, ten to a line, one unit worth a declared amount and of the kind of what flows; the links are thin wires. Its columns, its order and its handling of cycles are the Sankey's. See [The abacus diagram](#the-abacus-diagram).
 - **EdgeBundle** - Hierarchical edge bundling
 - **Chord** - Chord diagram layout
 - **Adjacency** - Adjacency matrix layout
@@ -57,8 +58,32 @@ positioned = tree config myTree
 - `DataViz.Layout.Sankey.Lanes` - lanes for links that span more than one column
 - `DataViz.Layout.Sankey.BackEdge` - the links that close a cycle (a link from a node to itself among them): which they are, where they stand on their nodes, a route under the chart
 - `DataViz.Layout.Sankey.Whole` - the chart with its back-edges routed and the nodes no link mentions on a shelf; optionally at a fixed scale
+- `DataViz.Layout.Abacus` - the abacus diagram: nodes of counted units, wires, a unit's worth (types in `DataViz.Layout.Abacus.Types`)
 - `DataViz.Layout.Chord` - Chord diagrams
 - `DataViz.Layout.Adjacency` - Adjacency matrix
+
+## The abacus diagram
+
+A Sankey shows a quantity by the width of a ribbon. The abacus shows it by **counting**: each node is a small grid of equal units, one unit is worth an amount that the picture states, and a unit's kind (drawn as its colour) is the kind of what flows through the node. It is Neurath's rule for Isotype, that more of a thing is shown by more signs and never by a bigger sign, on a Sankey's graph. A small node stays visible and countable beside a large one, and a node shows what it is made of.
+
+```purescript
+import DataViz.Layout.Abacus (computeLayout, defaultAbacusConfig, kindedBy, niceWorthFor, wirePath)
+
+links = kindedBy _.s rows                   -- a Sankey's rows, each given a kind (here: where it comes from)
+worth = niceWorthFor 40 links               -- 1, 2 or 5 times a power of ten; the largest node at most 40 units
+laid = computeLayout links (defaultAbacusConfig worth)
+-- laid.nodes: each with its box and its units, a unit being { x, y, size, mark }
+-- laid.wires: each with its two ends; `wirePath` gives a line to stroke
+```
+
+- **Input** - a Sankey's rows (`s`, `t`, `v`) with a `kind` on each: `kindedBy` adds one, `ofOneKind` when there is nothing to tell apart.
+- **A unit's worth** - `UnitWorth`, in the measure of the quantities. It is the reader's choice, as a map's scale is: `niceWorth` and `niceWorthFor` give a default, and a picture should say what it is.
+- **A node's units** - its total is the larger of what comes in and what goes out. A total of nothing is one `Empty` unit (draw it open); a total under one unit is one `Part` (draw it smaller); otherwise there are `round (total / worth)` units, all `Whole`, shared between the kinds by largest remainder, so that they add up and no kind is more than one unit from its true share.
+- **The grid** - `unitsPerLine` (ten), `unitSize`, `unitGap`, and `tally`: `TalliedBy { every: 5, gap: 2.0 }` sets the units in fives, across and down, so that many can still be counted.
+- **Columns and order** - the Sankey's own, from `config.sankey` (`alignment`, `nodeLayer`, `nodeSort` mean what they mean there). `nodeGap`, `layerGap`, `labelRoom` and `nodeMinWidth` leave room for names.
+- **Cycles** - a link the Sankey sets aside as a back-edge is a wire whose `course` is `TurningBack`, drawn under its two nodes. A link from a node to itself is no wire: its node has `returnsToItself`, to be drawn as a small mark.
+
+What a Sankey still does better: that what goes in comes out, seen at a glance in the widths; and how much went along each path. A wire here says only that two nodes are joined.
 
 ## Part of Hylograph
 
