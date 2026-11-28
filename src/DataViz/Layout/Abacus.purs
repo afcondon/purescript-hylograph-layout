@@ -14,26 +14,32 @@
 -- |   a source                  ╲──────── ▫▫▫
 -- | ```
 -- |
--- | The columns, the order of the nodes down a column and the links that
--- | close a cycle are the Sankey's (`computeLayoutWithConfig` on the same
--- | rows, with `config.sankey`): the abacus keeps them and replaces the
--- | sizes, since a node here is as large as its units.
+-- | The columns, the order down a column and the links that close a cycle
+-- | are the Sankey's (`computeLayoutWithConfig` on the same rows with
+-- | `config.sankey`, or `computeLayoutWithLanes` when wires have lanes): the
+-- | abacus keeps them and replaces the sizes, since a node here is as large
+-- | as its units.
 -- |
 -- | **The laws** (the test suite holds the layout to each):
 -- |
--- | - *A node's total* is the larger of what comes in and what goes out,
--- |   and its kinds are that side's (`throughput`).
+-- | - *A node's total* is the larger of what comes in and what goes out.
+-- | - *A node's kinds* (`Composition`; `IncomingScaled` unless told
+-- |   otherwise). If anything comes in, the kinds are those of what comes
+-- |   in, and a kind's quantity is what came in of it times
+-- |   `total / incoming` (so 1 unless more goes out than comes in). If
+-- |   nothing comes in, they are the kinds of what goes out. Either way the
+-- |   kinds' quantities sum to the total.
 -- | - *How many units.* With `n = total / worth`: a total of nothing is one
 -- |   `Empty`; `0 < n < 1` is one `Part`, of the node's largest kind;
 -- |   otherwise the node has `round n` units, all `Whole` (a half rounds
 -- |   up).
--- | - *Which kinds.* Those `round n` units are shared out by largest
--- |   remainder: a kind worth `q / worth = w` units gets `floor w` or
--- |   `floor w + 1` of them, the extra ones going to the kinds with the
--- |   largest fractions `w - floor w` (of two equal fractions, to the larger
--- |   kind). So the kinds' units sum to the node's, and no kind is more
--- |   than one unit from its true share. A kind worth less than one unit
--- |   may get none.
+-- | - *Which kinds get them.* Those `round n` units are shared out by
+-- |   largest remainder: a kind of quantity `q`, worth `w = q / worth`
+-- |   units, gets `floor w` or `floor w + 1` of them, the extra ones going
+-- |   to the kinds with the largest fractions `w - floor w` (of two equal
+-- |   fractions, to the larger kind). So the kinds' units sum to the
+-- |   node's, and no kind is more than one unit from its share. A kind
+-- |   worth less than one unit may get none.
 -- | - *Places.* A unit lies inside its node's box, which is exactly the box
 -- |   around the node's units; no two units of a node overlap; no two nodes
 -- |   overlap.
@@ -41,6 +47,13 @@
 -- |   quantity join. It turns back exactly when the Sankey set those links
 -- |   aside as back-edges, so an input with no cycle has none that do. A
 -- |   link from a node to itself is no wire: its node `returnsToItself`.
+-- | - *Lanes* (`Lanes`; on unless told otherwise). A wire that goes forward
+-- |   to the next column is `Onward`, from its source's right side to its
+-- |   target's left, with or without lanes. One that passes over one or
+-- |   more columns is `Laned`: it has a lane in each column it passes, and
+-- |   its line (`wireSegments`) goes through no node's box and through no
+-- |   node's room for a name (`labelRoom`, `nodeMinWidth`). The extent
+-- |   holds every wire's line.
 -- |
 -- | ```purescript
 -- | let links = kindedBy _.s rows                     -- a kind for each row
@@ -55,13 +68,14 @@ module DataViz.Layout.Abacus
   , unitMarks
   , niceWorth
   , niceWorthFor
+  , wireSegments
   , wirePath
   , module DataViz.Layout.Abacus.Types
   ) where
 
 import Prelude
 
-import Data.Array (concat, filter, foldl, length, mapMaybe, mapWithIndex, nub, replicate, snoc, sortBy, take, zipWith)
+import Data.Array (concat, filter, foldl, head, length, mapMaybe, mapWithIndex, nub, null, replicate, snoc, sortBy, take, zipWith)
 import Data.Foldable (any, maximum, sum)
 import Data.Int (ceil, floor, round, toNumber)
 import Data.Map (Map)
@@ -72,9 +86,10 @@ import Data.Number.Format (toString)
 import Data.Ord.Down (Down(..))
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import DataViz.Layout.Abacus.Types (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, AbacusUnit, AbacusWire, Extent, KindQuantity, LabelRoom, Point, Tally(..), Throughput, UnitMark(..), UnitWorth(..), WireCourse(..), defaultAbacusConfig, kindedBy, ofOneKind, turnsBack, worthOf)
+import DataViz.Layout.Abacus.Types (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, AbacusUnit, AbacusWire, Composition(..), Extent, KindQuantity, LabelRoom, LaneSlot, Lanes(..), Point, Tally(..), Throughput, UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), defaultAbacusConfig, kindedBy, ofOneKind, turnsBack, worthOf)
 import DataViz.Layout.Sankey.BackEdge (backEdges)
 import DataViz.Layout.Sankey.Compute (computeLayoutWithConfig)
+import DataViz.Layout.Sankey.Lanes (computeLayoutWithLanes, laneOf)
 
 -- ============================================================================
 -- What passes through each node
@@ -87,12 +102,10 @@ quantityOf link = max 0.0 link.v
 -- | What passes through each node, in the order the links first name the
 -- | nodes. A link from a node to itself counts once as coming in and once
 -- | as going out, as it does in the Sankey.
-throughput :: forall kind. Ord kind => Array (AbacusLink kind) -> Array (Throughput kind)
-throughput links = names <#> \name ->
+throughput :: forall kind. Ord kind => Composition -> Array (AbacusLink kind) -> Array (Throughput kind)
+throughput composition links = names <#> \name ->
   let
-    into = side comingIn name
-    out = side goingOut name
-    byKind = largestFirst (if total into >= total out then into else out)
+    byKind = largestFirst (composed composition (side comingIn name) (side goingOut name))
   in
     -- summed in the order of `byKind`, so that `unitMarks` counts the same number
     { name, total: sum (map _.quantity byKind), byKind }
@@ -116,15 +129,28 @@ throughput links = names <#> \name ->
   side :: Map String (Map kind Number) -> String -> Map kind Number
   side sides name = fromMaybe Map.empty (Map.lookup name sides)
 
-  total :: Map kind Number -> Number
-  total = sum
-
   largestFirst :: Map kind Number -> Array (KindQuantity kind)
   largestFirst byKind =
     (Map.toUnfoldable byKind :: Array (Tuple kind Number))
       # map (\(Tuple kind quantity) -> { kind, quantity })
       # filter (\share -> share.quantity > 0.0)
       # sortBy (comparing (\share -> Tuple (Down share.quantity) (Map.lookup share.kind firstNamed)))
+
+-- | A node's total by kind, from what comes in and what goes out of it,
+-- | each by kind. See `Composition`.
+composed :: forall kind. Ord kind => Composition -> Map kind Number -> Map kind Number -> Map kind Number
+composed composition into out = case composition of
+  LargerSide -> if cameIn >= wentOut then into else out
+  IncomingScaled
+    | not (cameIn > 0.0) -> out
+    | wentOut > cameIn -> map (_ * (wentOut / cameIn)) into
+    | otherwise -> into
+  IncomingAndArising
+    | wentOut > cameIn -> Map.unionWith (+) into (map (_ * ((wentOut - cameIn) / wentOut)) out)
+    | otherwise -> into
+  where
+  cameIn = sum into
+  wentOut = sum out
 
 -- ============================================================================
 -- A node's units
@@ -206,60 +232,23 @@ computeLayout links config =
       }
   }
   where
-  -- the Sankey of the same rows: its columns, its order, its back-edges
+  -- the Sankey of the same rows: its columns, its order, its back-edges,
+  -- and (with lanes) a waypoint in every column a long wire passes
   rows = links <#> \link -> { s: link.s, t: link.t, v: quantityOf link }
-  sankey = computeLayoutWithConfig rows config.sankey
-  setAside = Set.fromFoldable (map _.index (backEdges sankey))
+  sankey = case config.lanes of
+    WithoutLanes ->
+      let plain = computeLayoutWithConfig rows config.sankey
+      in { nodes: plain.nodes, waypoints: [], backEdges: backEdges plain }
+    WithLanes _ ->
+      let laned = computeLayoutWithLanes (\place _ -> Set.member place leading) rows config.sankey
+      in { nodes: laned.nodes, waypoints: laned.waypoints, backEdges: laned.backEdges }
+  laneGap = case config.lanes of
+    WithoutLanes -> 0.0
+    WithLanes { gap } -> max 0.0 gap
+  setAside = Set.fromFoldable (map _.index sankey.backEdges)
 
-  passing = Map.fromFoldable (map (\through -> Tuple through.name through) (throughput links))
+  passing = Map.fromFoldable (map (\through -> Tuple through.name through) (throughput config.composition links))
   selfLinked = Set.fromFoldable (map _.s (filter (\link -> link.s == link.t && quantityOf link > 0.0) links))
-
-  -- each column's nodes from the top, the columns from the left
-  columns =
-    foldl (\acc node -> Map.insertWith (flip (<>)) node.layer [ node ] acc) Map.empty sankey.nodes
-      # Map.toUnfoldable
-      # map (\(Tuple layer column) -> { layer, column: sortBy (comparing _.y0) column })
-
-  placing = foldl placeColumn { placed: [], left: config.origin.x, right: config.origin.x, bottom: config.origin.y } columns
-
-  placeColumn acc { layer, column } =
-    let
-      stood = foldl (standNode layer acc.left) { placed: [], top: config.origin.y, widest: 0.0, bottom: config.origin.y } column
-    in
-      { placed: acc.placed <> stood.placed
-      , left: acc.left + stood.widest + config.layerGap
-      , right: acc.left + stood.widest
-      , bottom: max acc.bottom stood.bottom
-      }
-
-  standNode layer left acc sankeyNode =
-    let
-      through = fromMaybe { name: sankeyNode.name, total: 0.0, byKind: [] } (Map.lookup sankeyNode.name passing)
-      marks = unitMarks config.worth through.byKind
-      size = gridSize config (length marks)
-      corner = { x: left, y: acc.top + config.labelRoom.above }
-      node =
-        { name: sankeyNode.name
-        , layer
-        , x0: corner.x
-        , y0: corner.y
-        , x1: corner.x + size.width
-        , y1: corner.y + size.height
-        , total: through.total
-        , units: unitsAt config corner marks
-        , returnsToItself: Set.member sankeyNode.name selfLinked
-        }
-      bottom = node.y1 + config.labelRoom.below
-    in
-      { placed: snoc acc.placed node
-      , top: bottom + config.nodeGap
-      , widest: max acc.widest (max size.width (config.nodeMinWidth node.name))
-      , bottom
-      }
-
-  byName :: Map String (AbacusNode kind)
-  byName = Map.fromFoldable (map (\node -> Tuple node.name node) placing.placed)
-  nodes = mapMaybe (\sankeyNode -> Map.lookup sankeyNode.name byName) sankey.nodes
 
   -- one wire for each pair of different nodes joined in one direction
   joined = foldl join { pairs: [], byPair: Map.empty } (mapWithIndex (\place link -> { place, link }) links)
@@ -275,29 +264,97 @@ computeLayout links config =
           , byPair: Map.insertWith both pair one acc.byPair
           }
 
+  -- a wire's lanes are asked for by the first of its links
+  leading = Set.fromFoldable (mapMaybe (\pair -> Map.lookup pair joined.byPair >>= \together -> head together.links) joined.pairs)
+
+  -- each column's nodes and lanes from the top, the columns from the left
+  columns =
+    foldl (\acc item -> Map.insertWith (<>) item.layer [ item ] acc) Map.empty (sankey.nodes <> sankey.waypoints)
+      # Map.toUnfoldable
+      # map (\(Tuple layer column) -> { layer, column: sortBy (comparing _.y0) column })
+
+  placing = foldl placeColumn
+    { placed: [], slots: Map.empty, sides: Map.empty, left: config.origin.x, right: config.origin.x, bottom: config.origin.y }
+    columns
+
+  placeColumn acc { layer, column } =
+    let
+      stood = foldl (standItem layer acc.left) { placed: [], lanes: [], top: config.origin.y, widest: 0.0, bottom: config.origin.y } column
+      right = acc.left + stood.widest
+    in
+      { placed: acc.placed <> stood.placed
+      , slots: foldl (\slots lane -> Map.insertWith (<>) lane.link [ { layer, x0: acc.left, x1: right, y: lane.y } ] slots) acc.slots stood.lanes
+      , sides: Map.insert layer right acc.sides
+      , left: right + config.layerGap
+      , right
+      , bottom: max acc.bottom stood.bottom
+      }
+
+  standItem layer left acc item = case laneOf item.name of
+    Just lane -> acc
+      { lanes = snoc acc.lanes { link: lane.link, y: acc.top + laneGap / 2.0 }
+      , top = acc.top + laneGap
+      , bottom = max acc.bottom (acc.top + laneGap)
+      }
+    Nothing ->
+      let
+        through = fromMaybe { name: item.name, total: 0.0, byKind: [] } (Map.lookup item.name passing)
+        marks = unitMarks config.worth through.byKind
+        size = gridSize config (length marks)
+        corner = { x: left, y: acc.top + config.labelRoom.above }
+        node =
+          { name: item.name
+          , layer
+          , x0: corner.x
+          , y0: corner.y
+          , x1: corner.x + size.width
+          , y1: corner.y + size.height
+          , total: through.total
+          , units: unitsAt config corner marks
+          , returnsToItself: Set.member item.name selfLinked
+          }
+        bottom = node.y1 + config.labelRoom.below
+      in
+        acc
+          { placed = snoc acc.placed node
+          , top = bottom + config.nodeGap
+          , widest = max acc.widest (max size.width (config.nodeMinWidth node.name))
+          , bottom = max acc.bottom bottom
+          }
+
+  byName :: Map String (AbacusNode kind)
+  byName = Map.fromFoldable (map (\node -> Tuple node.name node) placing.placed)
+  nodes = mapMaybe (\sankeyNode -> Map.lookup sankeyNode.name byName) sankey.nodes
+
   wires = joined.pairs # mapMaybe \pair@(Tuple sourceName targetName) -> ado
     together <- Map.lookup pair joined.byPair
     source <- Map.lookup sourceName byName
     target <- Map.lookup targetName byName
     in
-      if any (\place -> Set.member place setAside) together.links then
-        let
-          from = { x: (source.x0 + source.x1) / 2.0, y: source.y1 + config.labelRoom.below }
-          to = { x: (target.x0 + target.x1) / 2.0, y: target.y1 + config.labelRoom.below }
-        in
-          { source: sourceName, target: targetName, links: together.links, kind: together.kind, from, to, course: TurningBack { under: max from.y to.y + config.backWireDip } }
-      else
-        { source: sourceName
-        , target: targetName
-        , links: together.links
-        , kind: together.kind
-        , from: { x: source.x1, y: (source.y0 + source.y1) / 2.0 }
-        , to: { x: target.x0, y: (target.y0 + target.y1) / 2.0 }
-        , course: Onward
-        }
+      let
+        onward =
+          { source: sourceName
+          , target: targetName
+          , links: together.links
+          , kind: together.kind
+          , from: { x: source.x1, y: (source.y0 + source.y1) / 2.0 }
+          , to: { x: target.x0, y: (target.y0 + target.y1) / 2.0 }
+          , course: Onward
+          }
+        through = fromMaybe [] (head together.links >>= \place -> Map.lookup place placing.slots)
+      in
+        if any (\place -> Set.member place setAside) together.links then
+          let
+            from = { x: (source.x0 + source.x1) / 2.0, y: source.y1 + config.labelRoom.below }
+            to = { x: (target.x0 + target.x1) / 2.0, y: target.y1 + config.labelRoom.below }
+          in
+            onward { from = from, to = to, course = TurningBack { under: max from.y to.y + config.backWireDip } }
+        else if null through then onward
+        else onward { course = Laned { leaves: fromMaybe source.x1 (Map.lookup source.layer placing.sides), through } }
 
   lowestOf wire = case wire.course of
     Onward -> max wire.from.y wire.to.y
+    Laned { through } -> foldl (\acc slot -> max acc slot.y) (max wire.from.y wire.to.y) through
     TurningBack { under } -> under
 
 -- ============================================================================
@@ -325,21 +382,45 @@ niceWorth most largest
 -- | `niceWorth` for the largest node of `links`: at that worth no node has
 -- | more than `most` units.
 niceWorthFor :: forall kind. Ord kind => Int -> Array (AbacusLink kind) -> UnitWorth
-niceWorthFor most links = niceWorth most (fromMaybe 0.0 (maximum (map _.total (throughput links))))
+niceWorthFor most links = niceWorth most (fromMaybe 0.0 (maximum (map _.total (throughput LargerSide links))))
 
 -- ============================================================================
 -- Drawing a wire
 -- ============================================================================
 
--- | A wire's line, to be stroked thin. `Onward`: an S from its source's
--- | side to its target's. `TurningBack`: down from under its source, along
--- | and up to under its target, dipping towards `under`.
-wirePath :: forall kind. AbacusWire kind -> String
-wirePath wire = case wire.course of
-  Onward ->
-    let middle = (wire.from.x + wire.to.x) / 2.0
-    in "M" <> at wire.from.x wire.from.y <> " C" <> at middle wire.from.y <> " " <> at middle wire.to.y <> " " <> at wire.to.x wire.to.y
-  TurningBack { under } ->
-    "M" <> at wire.from.x wire.from.y <> " C" <> at wire.from.x under <> " " <> at wire.to.x under <> " " <> at wire.to.x wire.to.y
+-- | A wire's line, piece by piece. `Onward`: one S from its source's side
+-- | to its target's. `Laned`: level to the edge of its source's column,
+-- | then an S across each space between columns and level through each
+-- | lane, and a last S into its target's side. `TurningBack`: one curve
+-- | down from under its source and up to under its target, dipping towards
+-- | `under`.
+wireSegments :: forall kind. AbacusWire kind -> Array WireSegment
+wireSegments wire = case wire.course of
+  Onward -> [ across wire.from wire.to ]
+  TurningBack { under } -> [ Curved wire.from { x: wire.from.x, y: under } { x: wire.to.x, y: under } wire.to ]
+  Laned { leaves, through } ->
+    let
+      edge = { x: leaves, y: wire.from.y }
+      laned = foldl
+        ( \acc slot ->
+            { segments: acc.segments <> [ across acc.at { x: slot.x0, y: slot.y }, Straight { x: slot.x0, y: slot.y } { x: slot.x1, y: slot.y } ]
+            , at: { x: slot.x1, y: slot.y }
+            }
+        )
+        { segments: [ Straight wire.from edge ], at: edge }
+        through
+    in
+      snoc laned.segments (across laned.at wire.to)
   where
-  at x y = toString x <> "," <> toString y
+  across from to =
+    let middle = (from.x + to.x) / 2.0
+    in Curved from { x: middle, y: from.y } { x: middle, y: to.y } to
+
+-- | A wire's line as an SVG path, to be stroked thin.
+wirePath :: forall kind. AbacusWire kind -> String
+wirePath wire = "M" <> at wire.from <> foldl (\path segment -> path <> piece segment) "" (wireSegments wire)
+  where
+  piece = case _ of
+    Straight _ to -> " L" <> at to
+    Curved _ first second to -> " C" <> at first <> " " <> at second <> " " <> at to
+  at point = toString point.x <> "," <> toString point.y

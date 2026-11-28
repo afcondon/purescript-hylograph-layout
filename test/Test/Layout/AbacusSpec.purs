@@ -1,14 +1,16 @@
 -- | Test.Layout.AbacusSpec
 -- |
 -- | The abacus diagram, held to its laws: how many units a node has, how
--- | they are shared between kinds, that nothing overlaps, and that the
--- | columns, the order and the links that turn back are the Sankey's.
+-- | they are shared between kinds, that nothing overlaps, that the columns,
+-- | the order and the links that turn back are the Sankey's, and that a
+-- | wire which passes over a column runs through no node.
 -- |
 -- | Each law is checked on every case below: four written by hand (a flow
 -- | with no cycle, one with a cycle, one with links from a node to itself,
 -- | one of no quantity at all) and sixty made by a fixed generator, which
 -- | makes cycles, self-links, parallel links and links of nothing freely;
--- | each at several worths, line lengths and tallies.
+-- | each at several worths, line lengths, tallies, compositions and with
+-- | and without lanes.
 module Test.Layout.AbacusSpec
   ( runAbacusTests
   , abacusTestCount
@@ -24,14 +26,14 @@ import Data.Number (abs, pow)
 import Data.Number as Number
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import DataViz.Layout.Abacus (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, Tally(..), UnitMark(..), UnitWorth(..), WireCourse(..), computeLayout, defaultAbacusConfig, kindedBy, niceWorth, niceWorthFor, ofOneKind, throughput, turnsBack, unitMarks, wirePath, worthOf)
+import DataViz.Layout.Abacus (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, Composition(..), Lanes(..), Point, Tally(..), UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), computeLayout, defaultAbacusConfig, kindedBy, niceWorth, niceWorthFor, ofOneKind, throughput, turnsBack, unitMarks, wirePath, wireSegments, worthOf)
 import DataViz.Layout.Sankey.BackEdge (backEdges)
 import DataViz.Layout.Sankey.Compute (computeLayoutWithConfig)
 import Effect (Effect)
 import Effect.Console (log)
 
 abacusTestCount :: Int
-abacusTestCount = 16
+abacusTestCount = 22
 
 -- ============================================================================
 -- Cases
@@ -123,9 +125,11 @@ generated seed = (Array.foldl step { seed: next (seed * 7 + 1), links: [] } (Arr
 configs :: forall kind. Ord kind => Array (AbacusLink kind) -> Array AbacusConfig
 configs links =
   [ defaultAbacusConfig (niceWorthFor 40 links)
-  , (defaultAbacusConfig (niceWorthFor 150 links)) { tally = TalliedBy { every: 5, gap: 2.0 }, labelRoom = { above: 14.0, below: 11.0 } }
-  , (defaultAbacusConfig (UnitWorth 1.0)) { unitsPerLine = 7, unitSize = 3.0, unitGap = 0.5, nodeMinWidth = const 40.0 }
-  , (defaultAbacusConfig (UnitWorth 1000.0)) { tally = TalliedBy { every: 10, gap: 3.0 } }
+  , (defaultAbacusConfig (niceWorthFor 150 links))
+      { tally = TalliedBy { every: 5, gap: 2.0 }, labelRoom = { above: 14.0, below: 11.0 }, nodeMinWidth = const 60.0, composition = IncomingAndArising }
+  , (defaultAbacusConfig (UnitWorth 1.0))
+      { unitsPerLine = 7, unitSize = 3.0, unitGap = 0.5, nodeMinWidth = const 40.0, composition = LargerSide, lanes = WithoutLanes }
+  , (defaultAbacusConfig (UnitWorth 1000.0)) { tally = TalliedBy { every: 10, gap: 3.0 }, lanes = WithLanes { gap: 10.0 } }
   ]
 
 -- | A law that speaks of one layout, tried on every case at every config.
@@ -181,6 +185,72 @@ allApart boxes = all identity do
   Tuple j b <- Array.mapWithIndex Tuple boxes
   if i < j then [ apart a b ] else []
 
+-- | What comes into and goes out of a node, in all and of one kind.
+type Sides = { cameIn :: Number, wentOut :: Number, inOfKind :: Number, outOfKind :: Number }
+
+sidesOf :: forall kind. Eq kind => Array (AbacusLink kind) -> String -> kind -> Sides
+sidesOf links name kind =
+  { cameIn: sum (map quantity into)
+  , wentOut: sum (map quantity out)
+  , inOfKind: sum (map quantity (Array.filter (\l -> l.kind == kind) into))
+  , outOfKind: sum (map quantity (Array.filter (\l -> l.kind == kind) out))
+  }
+  where
+  into = Array.filter (\l -> l.t == name) links
+  out = Array.filter (\l -> l.s == name) links
+
+-- | How much of a node's total is of one kind: the law, restated.
+shareOf :: Composition -> Sides -> Number
+shareOf composition sides = case composition of
+  IncomingScaled ->
+    if sides.cameIn > 0.0 then sides.inOfKind * max 1.0 (sides.wentOut / sides.cameIn)
+    else sides.outOfKind
+  IncomingAndArising ->
+    sides.inOfKind + (if sides.wentOut > sides.cameIn then sides.outOfKind * (sides.wentOut - sides.cameIn) / sides.wentOut else 0.0)
+  LargerSide -> if sides.cameIn >= sides.wentOut then sides.inOfKind else sides.outOfKind
+
+-- | Points along a piece of a wire's line, its two ends among them.
+alongSegment :: WireSegment -> Array Point
+alongSegment segment = Array.range 0 24 <#> \step ->
+  let
+    t = toNumber step / 24.0
+    u = 1.0 - t
+  in
+    case segment of
+      Straight a b -> { x: u * a.x + t * b.x, y: u * a.y + t * b.y }
+      Curved a b c d ->
+        { x: u * u * u * a.x + 3.0 * u * u * t * b.x + 3.0 * u * t * t * c.x + t * t * t * d.x
+        , y: u * u * u * a.y + 3.0 * u * u * t * b.y + 3.0 * u * t * t * c.y + t * t * t * d.y
+        }
+
+-- | The point is within the box, and not merely on its edge.
+within :: Box -> Point -> Boolean
+within box point = point.x > box.x0 + 1.0e-6 && point.x < box.x1 - 1.0e-6 && point.y > box.y0 + 1.0e-6 && point.y < box.y1 - 1.0e-6
+
+-- | What a node keeps wires out of: its box, and its room for a name above
+-- | and below, as wide as the node's least width.
+keptClear :: forall kind. AbacusConfig -> AbacusNode kind -> Array Box
+keptClear config node =
+  [ boxOfNode node
+  , { x0: node.x0, x1: wide, y0: node.y0 - config.labelRoom.above, y1: node.y0 }
+  , { x0: node.x0, x1: wide, y0: node.y1, y1: node.y1 + config.labelRoom.below }
+  ]
+  where
+  wide = node.x0 + max (node.x1 - node.x0) (config.nodeMinWidth node.name)
+
+isLaned :: WireCourse -> Boolean
+isLaned = case _ of
+  Laned _ -> true
+  _ -> false
+
+-- | A long link over a column: A to C passes the column B stands in.
+passingOver :: Array (AbacusLink Kind)
+passingOver =
+  [ link "A" "B" 20.0 Power
+  , link "B" "C" 20.0 Power
+  , link "A" "C" 7.0 Heat
+  ]
+
 -- | 1, 2 or 5 times a power of ten.
 isNice :: Number -> Boolean
 isNice worth = any (\step -> near (mantissa / step) 1.0) [ 1.0, 2.0, 5.0, 10.0 ]
@@ -221,7 +291,7 @@ runAbacusTests = do
 
   -- 3
   shareFailure <- report "kinds: each has the floor of its share or one more, and they sum to the node's units"
-    ( everywhere \links config laid -> throughput links # all \through ->
+    ( everywhere \links config laid -> throughput config.composition links # all \through ->
         case Array.find (\node -> node.name == through.name) laid.nodes of
           Nothing -> false
           Just node | through.total / worthOf config.worth < 1.0 -> all (not <<< isWhole <<< _.mark) node.units
@@ -236,7 +306,7 @@ runAbacusTests = do
 
   -- 4
   remainderFailure <- report "kinds: a unit left over goes to no kind with a smaller remainder than one that went without"
-    ( everywhere \links config laid -> throughput links # all \through ->
+    ( everywhere \links config laid -> throughput config.composition links # all \through ->
         case Array.find (\node -> node.name == through.name) laid.nodes of
           Nothing -> false
           Just _ | through.total / worthOf config.worth < 1.0 -> true
@@ -287,6 +357,7 @@ runAbacusTests = do
           && all
             ( \wire -> case wire.course of
                 Onward -> true
+                Laned _ -> true
                 TurningBack { under } -> under <= laid.extent.y1 + 1.0e-9 && under >= max wire.from.y wire.to.y
             )
             laid.wires
@@ -309,15 +380,18 @@ runAbacusTests = do
     )
 
   -- 10
-  sankeyFailure <- report "the columns, and the order down each, are the Sankey's of the same rows"
+  sankeyFailure <- report "the columns are the Sankey's of the same rows; without lanes, so is the order down each"
     ( everywhere \links config laid ->
         let
           sankey = computeLayoutWithConfig (links <#> \l -> { s: l.s, t: l.t, v: quantity l }) config.sankey
+          layers :: forall r. Array { name :: String, layer :: Int | r } -> Array (Tuple String Int)
+          layers nodes = Array.sort (map (\node -> Tuple node.name node.layer) nodes)
           down :: forall r. Array { name :: String, layer :: Int, y0 :: Number | r } -> Array (Array String)
           down nodes = Array.nub (Array.sort (map _.layer nodes)) <#> \layer ->
             map _.name (Array.sortWith _.y0 (Array.filter (\node -> node.layer == layer) nodes))
         in
-          map _.name laid.nodes == map _.name sankey.nodes && down laid.nodes == down sankey.nodes
+          layers laid.nodes == layers sankey.nodes
+            && (config.lanes /= WithoutLanes || (map _.name laid.nodes == map _.name sankey.nodes && down laid.nodes == down sankey.nodes))
     )
 
   -- 11
@@ -398,10 +472,106 @@ runAbacusTests = do
           == [ "M49,7 C59,7 59,7 69,7" ]
     )
 
+  -- 17
+  compositionFailure <- report "kinds: what comes in, scaled to the total; what goes out where nothing comes in (and the two other compositions)"
+    ( everywhere \links config _ -> throughput config.composition links # all \through ->
+        Array.nub (map _.kind links) # all \kind ->
+          let
+            expected = shareOf config.composition (sidesOf links through.name kind)
+            given = fromMaybe 0.0 (map _.quantity (Array.find (\share -> share.kind == kind) through.byKind))
+          in
+            abs (given - expected) <= 1.0e-9 * max 1.0 expected
+    )
+
+  -- 18
+  let
+    -- N takes in 3 of power and 1 of heat, and sends out 8 as loss
+    arising = [ link "X" "N" 3.0 Power, link "Y" "N" 1.0 Heat, link "N" "Z" 8.0 Loss ]
+    marksOf name composition = map (map _.mark <<< _.units)
+      (Array.find (\node -> node.name == name) (computeLayout arising ((defaultAbacusConfig (UnitWorth 1.0)) { composition = composition })).nodes)
+    times = Array.replicate
+  composedFailure <- report "worked by hand: 3 and 1 in, 8 out is 6 and 2 scaled; 3, 1 and 4 arising; 8 by the larger side; a source is what it sends"
+    ( marksOf "N" IncomingScaled == Just (times 6 (Whole Power) <> times 2 (Whole Heat))
+        && marksOf "N" IncomingAndArising == Just (times 4 (Whole Loss) <> times 3 (Whole Power) <> times 1 (Whole Heat))
+        && marksOf "N" LargerSide == Just (times 8 (Whole Loss))
+        && all (\composition -> marksOf "X" composition == Just (times 3 (Whole Power)) && marksOf "Z" composition == Just (times 8 (Whole Loss)))
+          [ IncomingScaled, IncomingAndArising, LargerSide ]
+    )
+
+  -- 19
+  courseFailure <- report "a wire is Laned exactly when lanes are on, it goes forward and its target is two or more columns on; a wire to the next column runs side to side, as without lanes"
+    ( everywhere \_ config laid -> laid.wires # all \wire ->
+        case Array.find (\node -> node.name == wire.source) laid.nodes, Array.find (\node -> node.name == wire.target) laid.nodes of
+          Just source, Just target ->
+            let
+              long = config.lanes /= WithoutLanes && not (turnsBack wire) && target.layer - source.layer > 1
+              sideToSide = near wire.from.x source.x1 && near wire.from.y ((source.y0 + source.y1) / 2.0)
+                && near wire.to.x target.x0
+                && near wire.to.y ((target.y0 + target.y1) / 2.0)
+            in
+              isLaned wire.course == long
+                && (turnsBack wire || sideToSide)
+                && case wire.course of
+                  Onward ->
+                    let middle = (wire.from.x + wire.to.x) / 2.0
+                    in wireSegments wire == [ Curved wire.from { x: middle, y: wire.from.y } { x: middle, y: wire.to.y } wire.to ]
+                  Laned { through } -> map _.layer through == Array.range (source.layer + 1) (target.layer - 1)
+                  TurningBack _ -> true
+          _, _ -> false
+    )
+
+  -- 20
+  clearFailure <- report "a laned wire's line passes through no node's box and through no node's room for a name"
+    ( everywhere \_ config laid ->
+        let
+          kept = laid.nodes >>= keptClear config
+        in
+          Array.filter (isLaned <<< _.course) laid.wires # all \wire ->
+            (wireSegments wire >>= alongSegment) # all \point -> not (any (\box -> within box point) kept)
+    )
+
+  -- 21
+  heldFailure <- report "the extent holds every wire's line, and a wire's line is unbroken from its one end to its other"
+    ( everywhere \_ _ laid -> laid.wires # all \wire ->
+        let
+          segments = wireSegments wire
+          ends = segments <#> case _ of
+            Straight a b -> { first: a, last: b }
+            Curved a _ _ d -> { first: a, last: d }
+        in
+          all (\point -> point.x >= laid.extent.x0 - 1.0e-9 && point.x <= laid.extent.x1 + 1.0e-9 && point.y >= laid.extent.y0 - 1.0e-9 && point.y <= laid.extent.y1 + 1.0e-9)
+            (segments >>= alongSegment)
+            && map _.first (Array.head ends) == Just wire.from
+            && map _.last (Array.last ends) == Just wire.to
+            && all identity (Array.zipWith (\one following -> one.last == following.first) ends (Array.drop 1 ends))
+    )
+
+  -- 22
+  let
+    over = computeLayout passingOver ((defaultAbacusConfig (UnitWorth 1.0)) { labelRoom = { above: 0.0, below: 12.0 } })
+    direct = computeLayout passingOver ((defaultAbacusConfig (UnitWorth 1.0)) { labelRoom = { above: 0.0, below: 12.0 }, lanes = WithoutLanes })
+    longWire laid = Array.find (\wire -> wire.source == "A" && wire.target == "C") laid.wires
+    middleNode = Array.find (\node -> node.name == "B") over.nodes
+  laneFailure <- report "worked by hand: A to C over B's column has one lane there, above or below B and its name; without lanes it runs straight through"
+    ( case longWire over, middleNode of
+        Just wire, Just middle -> case wire.course of
+          Laned { leaves, through: [ slot ] } ->
+            slot.layer == 1 && near slot.x0 middle.x0 && slot.x1 >= middle.x1
+              && (slot.y < middle.y0 || slot.y > middle.y1 + 12.0)
+              && leaves <= slot.x0
+              && Array.length (wireSegments wire) == 4
+          _ -> false
+        _, _ -> false
+        && map _.course (longWire direct) == Just Onward
+        && Array.length over.wires == 3
+        && Array.length (Array.filter (isLaned <<< _.course) over.wires) == 1
+    )
+
   let
     failures = Array.length $ Array.filter identity
       [ totalFailure, countFailure, shareFailure, remainderFailure, workedFailure, unitsApartFailure, insideFailure, nodesApartFailure
       , gridFailure, sankeyFailure, wireFailure, acyclicFailure, cyclicFailure, selfFailure, niceFailure, nothingFailure
+      , compositionFailure, composedFailure, courseFailure, clearFailure, heldFailure, laneFailure
       ]
   log $ "\nAbacus tests: " <> show (abacusTestCount - failures) <> "/" <> show abacusTestCount <> " passed"
   pure failures

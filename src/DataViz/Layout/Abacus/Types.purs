@@ -10,6 +10,8 @@ module DataViz.Layout.Abacus.Types
   , UnitWorth(..)
   , worthOf
   , Tally(..)
+  , Composition(..)
+  , Lanes(..)
   , LabelRoom
   , AbacusConfig
   , defaultAbacusConfig
@@ -19,7 +21,9 @@ module DataViz.Layout.Abacus.Types
   , AbacusUnit
   , AbacusNode
   , Point
+  , LaneSlot
   , WireCourse(..)
+  , WireSegment(..)
   , AbacusWire
   , turnsBack
   , Extent
@@ -63,6 +67,35 @@ data Tally
 
 derive instance eqTally :: Eq Tally
 
+-- | Which kinds a node's units are, where what comes in and what goes out
+-- | differ. The node's total is the larger of the two whichever is chosen.
+-- |
+-- | - `IncomingScaled` (the default): the kinds of what comes in, each
+-- |   scaled by `total / incoming` so that they sum to the total; a node
+-- |   that nothing comes into has the kinds of what goes out.
+-- | - `IncomingAndArising`: the kinds of what comes in, at their own
+-- |   amounts; if more goes out than comes in, the rest (what arises in the
+-- |   node) is shared among the kinds of what goes out, in their
+-- |   proportions.
+-- | - `LargerSide`: the kinds of whichever side is larger (what comes in,
+-- |   when they are equal).
+data Composition
+  = IncomingScaled
+  | IncomingAndArising
+  | LargerSide
+
+derive instance eqComposition :: Eq Composition
+
+-- | Whether a wire that passes over one or more columns is given a lane: a
+-- | place kept for it in each column it passes, between the nodes there, so
+-- | that it runs through no node and no name. `gap` is the room a lane takes
+-- | in a column, top to bottom; the wire runs along its middle.
+data Lanes
+  = WithoutLanes
+  | WithLanes { gap :: Number }
+
+derive instance eqLanes :: Eq Lanes
+
 -- | Room kept clear around a node's units for what the caller writes there
 -- | (a name, a sign): `above` the first line of units and `below` the last.
 type LabelRoom = { above :: Number, below :: Number }
@@ -70,6 +103,8 @@ type LabelRoom = { above :: Number, below :: Number }
 -- | `worth`: what one unit is worth. `unitsPerLine`: how many units to a
 -- | line before the next line starts. `unitSize`: a unit's side. `unitGap`:
 -- | between one unit and the next, across and down. `tally`: grouping.
+-- |
+-- | `composition`: see `Composition`. `lanes`: see `Lanes`.
 -- |
 -- | `nodeGap`: between one node and the next below it (beyond the label
 -- | room). `layerGap`: between the widest node of one column and the left of
@@ -81,7 +116,8 @@ type LabelRoom = { above :: Number, below :: Number }
 -- | `origin`: the top left corner of the picture.
 -- |
 -- | `sankey`: the Sankey layout that says which column a node is in, the
--- | order of the nodes down a column, and which links turn back. Its
+-- | order of the nodes (and of the lanes) down a column, and which links
+-- | turn back. Its
 -- | `alignment`, `nodeLayer` and `nodeSort` mean here what they mean there.
 -- | Its sizes (`extent`, `nodeWidth`, `nodePadding`) reach the abacus only
 -- | through the order that the Sankey's relaxation settles on.
@@ -91,6 +127,8 @@ type AbacusConfig =
   , unitSize :: Number
   , unitGap :: Number
   , tally :: Tally
+  , composition :: Composition
+  , lanes :: Lanes
   , nodeGap :: Number
   , layerGap :: Number
   , labelRoom :: LabelRoom
@@ -100,8 +138,9 @@ type AbacusConfig =
   , sankey :: SankeyConfig
   }
 
--- | Ten units to a line, each 4 square and 1 apart, in no groups; columns 20
--- | apart, nodes 12 apart with no room kept for labels; the Sankey's own
+-- | Ten units to a line, each 4 square and 1 apart, in no groups; kinds by
+-- | what comes in; lanes, each 6 deep; columns 20 apart, nodes 12 apart with
+-- | no room kept for labels; the Sankey's own
 -- | defaults for a chart 960 by 600.
 defaultAbacusConfig :: UnitWorth -> AbacusConfig
 defaultAbacusConfig worth =
@@ -110,6 +149,8 @@ defaultAbacusConfig worth =
   , unitSize: 4.0
   , unitGap: 1.0
   , tally: Untallied
+  , composition: IncomingScaled
+  , lanes: WithLanes { gap: 6.0 }
   , nodeGap: 12.0
   , layerGap: 20.0
   , labelRoom: { above: 0.0, below: 0.0 }
@@ -122,9 +163,9 @@ defaultAbacusConfig worth =
 type KindQuantity kind = { kind :: kind, quantity :: Number }
 
 -- | What passes through a node: `total` is the larger of what comes in and
--- | what goes out (what comes in, when they are equal), and `byKind` is that
--- | side by kind, the largest first (kinds of equal quantity in the order
--- | the links first name them).
+-- | what goes out, and `byKind` is the total by kind as the `Composition`
+-- | shares it out, the largest first (kinds of equal quantity in the order
+-- | the links first name them). The quantities of `byKind` sum to `total`.
 type Throughput kind = { name :: String, total :: Number, byKind :: Array (KindQuantity kind) }
 
 -- | What a unit says. `Whole`: one unit's worth of a kind. `Part`: an amount
@@ -166,15 +207,33 @@ type AbacusNode kind =
 
 type Point = { x :: Number, y :: Number }
 
+-- | A lane's place in one column: the wire enters at (`x0`, `y`), the
+-- | column's left side, and leaves at (`x1`, `y`), its right side.
+type LaneSlot = { layer :: Int, x0 :: Number, x1 :: Number, y :: Number }
+
 -- | How a wire runs. `Onward`: from the right side of its source to the
--- | left side of its target. `TurningBack`: it closes a cycle (the Sankey
--- | set it aside as a back-edge), and runs from under its source to under
--- | its target, no lower than `under`.
+-- | left side of its target, which is in the next column (or, with
+-- | `WithoutLanes`, in any later one). `Laned`: its target is two or more
+-- | columns on; it runs level from its source to `leaves`, the right side of
+-- | its source's column, and then through a lane in each column it passes,
+-- | in order, crossing from one column to the next in the space between
+-- | them. `TurningBack`: it closes a cycle (the Sankey set it aside as a
+-- | back-edge), and runs from under its source to under its target, no
+-- | lower than `under`.
 data WireCourse
   = Onward
+  | Laned { leaves :: Number, through :: Array LaneSlot }
   | TurningBack { under :: Number }
 
 derive instance eqWireCourse :: Eq WireCourse
+
+-- | A piece of a wire's line: straight from one point to another, or a
+-- | cubic curve from the first point to the last by two control points.
+data WireSegment
+  = Straight Point Point
+  | Curved Point Point Point Point
+
+derive instance eqWireSegment :: Eq WireSegment
 
 -- | A wire says only that two nodes are joined, and which way: there is one
 -- | for each pair of different nodes that links of a quantity join in one
@@ -194,6 +253,7 @@ type AbacusWire kind =
 turnsBack :: forall kind. AbacusWire kind -> Boolean
 turnsBack wire = case wire.course of
   Onward -> false
+  Laned _ -> false
   TurningBack _ -> true
 
 type Extent = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
@@ -202,7 +262,7 @@ type Extent = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
 -- | that what is given by a node's place there (a colour, say) is the same
 -- | in both pictures. `wires`: in the order the links first join each pair. `worth`: what a
 -- | unit is worth, to be said beside the picture. `extent`: the box around
--- | everything, label room and the wires that turn back included.
+-- | everything, label room, lanes and the wires that turn back included.
 type AbacusLayout kind =
   { nodes :: Array (AbacusNode kind)
   , wires :: Array (AbacusWire kind)
