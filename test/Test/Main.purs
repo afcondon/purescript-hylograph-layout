@@ -13,6 +13,7 @@ import Test.Layout.SankeySpec (runSankeyTests)
 import Test.Layout.SankeyWholeSpec (runSankeyWholeTests, sankeyWholeTestCount)
 import Test.Layout.SankeyScaleSpec (runSankeyScaleTests, sankeyScaleTestCount)
 import Test.Layout.SankeyOptionsSpec (runSankeyOptionsTests, sankeyOptionsTestCount)
+import Test.Layout.AbacusSpec (runAbacusTests, abacusTestCount)
 import Test.Layout.TreeSpec (runTreeTests)
 import Test.Layout.ClusterSpec (runClusterTests)
 import Test.Layout.StateMachineSpec (runStateMachineTests)
@@ -44,6 +45,7 @@ main = do
   sankeyWholeFailures <- runSankeyWholeTests
   sankeyScaleFailures <- runSankeyScaleTests
   sankeyOptionsFailures <- runSankeyOptionsTests
+  abacusFailures <- runAbacusTests
   treeFailures <- runTreeTests
   clusterFailures <- runClusterTests
   stateMachineFailures <- runStateMachineTests
@@ -65,7 +67,7 @@ main = do
   placedFailures <- runPlacedTests
 
   -- Summary
-  let totalFailures = sankeyFailures + sankeyWholeFailures + sankeyScaleFailures + sankeyOptionsFailures + treeFailures + clusterFailures + stateMachineFailures + adjacencyFailures + packFailures + treemapFailures + partitionFailures + edgebundleFailures + masonryFailures + shelfFailures + waffleFailures + stackedFailures + waterfallFailures + justifiedFailures + binpackFailures + calendarFailures + swimlaneFailures + adaptersFailures + placedFailures
+  let totalFailures = sankeyFailures + sankeyWholeFailures + sankeyScaleFailures + sankeyOptionsFailures + abacusFailures + treeFailures + clusterFailures + stateMachineFailures + adjacencyFailures + packFailures + treemapFailures + partitionFailures + edgebundleFailures + masonryFailures + shelfFailures + waffleFailures + stackedFailures + waterfallFailures + justifiedFailures + binpackFailures + calendarFailures + swimlaneFailures + adaptersFailures + placedFailures
   log "\n================================"
   log "Summary"
   log "================================"
@@ -73,6 +75,7 @@ main = do
   log $ "Sankey whole: " <> show (sankeyWholeTestCount - sankeyWholeFailures) <> "/" <> show sankeyWholeTestCount <> " passed"
   log $ "Sankey scale: " <> show (sankeyScaleTestCount - sankeyScaleFailures) <> "/" <> show sankeyScaleTestCount <> " passed"
   log $ "Sankey options: " <> show (sankeyOptionsTestCount - sankeyOptionsFailures) <> "/" <> show sankeyOptionsTestCount <> " passed"
+  log $ "Abacus: " <> show (abacusTestCount - abacusFailures) <> "/" <> show abacusTestCount <> " passed"
   log $ "Tree: " <> show (6 - treeFailures) <> "/6 passed"
   log $ "Cluster: " <> show (4 - clusterFailures) <> "/4 passed"
   log $ "StateMachine: " <> show (6 - stateMachineFailures) <> "/6 passed"
