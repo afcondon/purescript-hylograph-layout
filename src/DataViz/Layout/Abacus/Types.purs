@@ -15,6 +15,7 @@ module DataViz.Layout.Abacus.Types
   , LabelRoom
   , AbacusConfig
   , defaultAbacusConfig
+  , Origin(..)
   , KindQuantity
   , Throughput
   , UnitMark(..)
@@ -67,21 +68,25 @@ data Tally
 
 derive instance eqTally :: Eq Tally
 
--- | Which kinds a node's units are, where what comes in and what goes out
--- | differ. The node's total is the larger of the two whichever is chosen.
+-- | Which kinds a node's units are, and which of them were carried in and
+-- | which arose in the node, where what comes in and what goes out differ.
+-- | The node's total is the larger of the two whichever is chosen.
 -- |
--- | - `IncomingScaled` (the default): the kinds of what comes in, each
--- |   scaled by `total / incoming` so that they sum to the total; a node
--- |   that nothing comes into has the kinds of what goes out.
--- | - `IncomingAndArising`: the kinds of what comes in, at their own
--- |   amounts; if more goes out than comes in, the rest (what arises in the
--- |   node) is shared among the kinds of what goes out, in their
--- |   proportions.
+-- | - `IncomingAndArising` (the default): what comes in, by kind, at its
+-- |   own amounts, `Carried`; if more goes out than comes in, the rest is
+-- |   what arises in the node: it is shared among the kinds of what goes
+-- |   out, in their proportions, and is `Arising`. So a node that nothing
+-- |   comes into (a source) is all `Arising`.
+-- | - `IncomingScaled`: the kinds of what comes in, each scaled by
+-- |   `total / incoming` so that they sum to the total, all `Carried`; a
+-- |   node that nothing comes into has the kinds of what goes out,
+-- |   `Arising`.
 -- | - `LargerSide`: the kinds of whichever side is larger (what comes in,
--- |   when they are equal).
+-- |   when they are equal): `Carried`, but `Arising` where nothing comes
+-- |   in.
 data Composition
-  = IncomingScaled
-  | IncomingAndArising
+  = IncomingAndArising
+  | IncomingScaled
   | LargerSide
 
 derive instance eqComposition :: Eq Composition
@@ -110,8 +115,10 @@ type LabelRoom = { above :: Number, below :: Number }
 -- | room). `layerGap`: between the widest node of one column and the left of
 -- | the next column. `labelRoom`: see `LabelRoom`. `nodeMinWidth`: a node's
 -- | least width in its column, by name (room for its label); the units keep
--- | to the left of it. `backWireDip`: how far a wire that turns back dips
--- | below the lower of its two nodes.
+-- | to the left of it. `backWireDip`: from the bottom of the lowest node
+-- | (its label room counted) to the channel of the first wire that turns
+-- | back, and the most a wire's turns are rounded by. `backWireGap`: from
+-- | one such channel to the next.
 -- |
 -- | `origin`: the top left corner of the picture.
 -- |
@@ -134,12 +141,13 @@ type AbacusConfig =
   , labelRoom :: LabelRoom
   , nodeMinWidth :: String -> Number
   , backWireDip :: Number
+  , backWireGap :: Number
   , origin :: Point
   , sankey :: SankeyConfig
   }
 
 -- | Ten units to a line, each 4 square and 1 apart, in no groups; kinds by
--- | what comes in; lanes, each 6 deep; columns 20 apart, nodes 12 apart with
+-- | what comes in and what arises; lanes, each 6 deep; columns 20 apart, nodes 12 apart with
 -- | no room kept for labels; the Sankey's own
 -- | defaults for a chart 960 by 600.
 defaultAbacusConfig :: UnitWorth -> AbacusConfig
@@ -149,39 +157,55 @@ defaultAbacusConfig worth =
   , unitSize: 4.0
   , unitGap: 1.0
   , tally: Untallied
-  , composition: IncomingScaled
+  , composition: IncomingAndArising
   , lanes: WithLanes { gap: 6.0 }
   , nodeGap: 12.0
   , layerGap: 20.0
   , labelRoom: { above: 0.0, below: 0.0 }
   , nodeMinWidth: const 0.0
   , backWireDip: 16.0
+  , backWireGap: 5.0
   , origin: { x: 0.0, y: 0.0 }
   , sankey: defaultSankeyConfig 960.0 600.0
   }
 
-type KindQuantity kind = { kind :: kind, quantity :: Number }
+-- | Whether an amount came into a node (`Carried`) or first appears in it
+-- | (`Arising`): see `Composition`.
+data Origin
+  = Carried
+  | Arising
+
+derive instance eqOrigin :: Eq Origin
+derive instance ordOrigin :: Ord Origin
+instance showOrigin :: Show Origin where
+  show = case _ of
+    Carried -> "Carried"
+    Arising -> "Arising"
+
+type KindQuantity kind = { kind :: kind, origin :: Origin, quantity :: Number }
 
 -- | What passes through a node: `total` is the larger of what comes in and
--- | what goes out, and `byKind` is the total by kind as the `Composition`
--- | shares it out, the largest first (kinds of equal quantity in the order
--- | the links first name them). The quantities of `byKind` sum to `total`.
+-- | what goes out, and `byKind` is the total by kind and origin as the
+-- | `Composition` shares it out, the largest first (of equal quantities,
+-- | kinds in the order the links first name them, and carried before
+-- | arising). The quantities of `byKind` sum to `total`.
 type Throughput kind = { name :: String, total :: Number, byKind :: Array (KindQuantity kind) }
 
--- | What a unit says. `Whole`: one unit's worth of a kind. `Part`: an amount
--- | of that kind which is more than nothing and less than one unit; drawn
--- | smaller. `Empty`: nothing; drawn open.
+-- | What a unit says. `Whole`: one unit's worth of a kind, carried into the
+-- | node or arising in it. `Part`: an amount of that kind which is more
+-- | than nothing and less than one unit; drawn smaller. `Empty`: nothing;
+-- | drawn open.
 data UnitMark kind
-  = Whole kind
-  | Part kind
+  = Whole Origin kind
+  | Part Origin kind
   | Empty
 
 derive instance eqUnitMark :: Eq kind => Eq (UnitMark kind)
 derive instance functorUnitMark :: Functor UnitMark
 instance showUnitMark :: Show kind => Show (UnitMark kind) where
   show = case _ of
-    Whole kind -> "(Whole " <> show kind <> ")"
-    Part kind -> "(Part " <> show kind <> ")"
+    Whole origin kind -> "(Whole " <> show origin <> " " <> show kind <> ")"
+    Part origin kind -> "(Part " <> show origin <> " " <> show kind <> ")"
     Empty -> "Empty"
 
 -- | A unit's place: its top left corner and its side. A `Part` and an
@@ -211,19 +235,24 @@ type Point = { x :: Number, y :: Number }
 -- | column's left side, and leaves at (`x1`, `y`), its right side.
 type LaneSlot = { layer :: Int, x0 :: Number, x1 :: Number, y :: Number }
 
--- | How a wire runs. `Onward`: from the right side of its source to the
--- | left side of its target, which is in the next column (or, with
--- | `WithoutLanes`, in any later one). `Laned`: its target is two or more
--- | columns on; it runs level from its source to `leaves`, the right side of
--- | its source's column, and then through a lane in each column it passes,
--- | in order, crossing from one column to the next in the space between
--- | them. `TurningBack`: it closes a cycle (the Sankey set it aside as a
--- | back-edge), and runs from under its source to under its target, no
--- | lower than `under`.
+-- | How a wire runs. Every wire leaves the right side of its source at
+-- | `from` and enters the left side of its target at `to`, and first runs
+-- | level to the right side of its source's column.
+-- |
+-- | `Onward`: from `leaves`, the right side of its source's column, across
+-- | to its target, which is in the next column (or, with `WithoutLanes`,
+-- | in any later one). `Laned`: its target is two or more columns on; from
+-- | `leaves` it goes through a lane in each column it passes, in order,
+-- | crossing from one column to the next in the space between them.
+-- | `TurningBack`: it closes a cycle (the Sankey set it aside as a
+-- | back-edge); it goes down at `down`, in the space after its source's
+-- | column, back along a channel at `under`, below every node, and up at
+-- | `up`, in the space before its target's column. `turn`: how far its
+-- | four turns are rounded.
 data WireCourse
-  = Onward
+  = Onward { leaves :: Number }
   | Laned { leaves :: Number, through :: Array LaneSlot }
-  | TurningBack { under :: Number }
+  | TurningBack { down :: Number, up :: Number, under :: Number, turn :: Number }
 
 derive instance eqWireCourse :: Eq WireCourse
 
@@ -252,7 +281,7 @@ type AbacusWire kind =
 
 turnsBack :: forall kind. AbacusWire kind -> Boolean
 turnsBack wire = case wire.course of
-  Onward -> false
+  Onward _ -> false
   Laned _ -> false
   TurningBack _ -> true
 
@@ -262,7 +291,9 @@ type Extent = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
 -- | that what is given by a node's place there (a colour, say) is the same
 -- | in both pictures. `wires`: in the order the links first join each pair. `worth`: what a
 -- | unit is worth, to be said beside the picture. `extent`: the box around
--- | everything, label room, lanes and the wires that turn back included.
+-- | everything, label room, lanes and the wires that turn back included;
+-- | such a wire may run to the left of `origin` or to the right of the last
+-- | column.
 type AbacusLayout kind =
   { nodes :: Array (AbacusNode kind)
   , wires :: Array (AbacusWire kind)

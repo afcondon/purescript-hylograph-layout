@@ -26,14 +26,14 @@ import Data.Number (abs, pow)
 import Data.Number as Number
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import DataViz.Layout.Abacus (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, Composition(..), Lanes(..), Point, Tally(..), UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), computeLayout, defaultAbacusConfig, kindedBy, niceWorth, niceWorthFor, ofOneKind, throughput, turnsBack, unitMarks, wirePath, wireSegments, worthOf)
+import DataViz.Layout.Abacus (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, Composition(..), Lanes(..), Origin(..), Point, Tally(..), UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), computeLayout, defaultAbacusConfig, kindedBy, niceWorth, niceWorthFor, ofOneKind, throughput, turnsBack, unitMarks, wirePath, wireSegments, worthOf)
 import DataViz.Layout.Sankey.BackEdge (backEdges)
 import DataViz.Layout.Sankey.Compute (computeLayoutWithConfig)
 import Effect (Effect)
 import Effect.Console (log)
 
 abacusTestCount :: Int
-abacusTestCount = 22
+abacusTestCount = 23
 
 -- ============================================================================
 -- Cases
@@ -126,7 +126,7 @@ configs :: forall kind. Ord kind => Array (AbacusLink kind) -> Array AbacusConfi
 configs links =
   [ defaultAbacusConfig (niceWorthFor 40 links)
   , (defaultAbacusConfig (niceWorthFor 150 links))
-      { tally = TalliedBy { every: 5, gap: 2.0 }, labelRoom = { above: 14.0, below: 11.0 }, nodeMinWidth = const 60.0, composition = IncomingAndArising }
+      { tally = TalliedBy { every: 5, gap: 2.0 }, labelRoom = { above: 14.0, below: 11.0 }, nodeMinWidth = const 60.0, composition = IncomingScaled }
   , (defaultAbacusConfig (UnitWorth 1.0))
       { unitsPerLine = 7, unitSize = 3.0, unitGap = 0.5, nodeMinWidth = const 40.0, composition = LargerSide, lanes = WithoutLanes }
   , (defaultAbacusConfig (UnitWorth 1000.0)) { tally = TalliedBy { every: 10, gap: 3.0 }, lanes = WithLanes { gap: 10.0 } }
@@ -157,12 +157,24 @@ quantity l = max 0.0 l.v
 
 isWhole :: forall kind. UnitMark kind -> Boolean
 isWhole = case _ of
-  Whole _ -> true
+  Whole _ _ -> true
   _ -> false
 
--- | How many of a node's units are whole units of `kind`.
-wholeOf :: forall kind. Eq kind => kind -> AbacusNode kind -> Int
-wholeOf kind node = Array.length (Array.filter (\unit -> unit.mark == Whole kind) node.units)
+-- | How many of a node's units are whole units of `kind`, carried or arising.
+wholeOf :: forall kind. Eq kind => Origin -> kind -> AbacusNode kind -> Int
+wholeOf origin kind node = Array.length (Array.filter (\unit -> unit.mark == Whole origin kind) node.units)
+
+isArising :: forall kind. UnitMark kind -> Boolean
+isArising = case _ of
+  Whole Arising _ -> true
+  Part Arising _ -> true
+  _ -> false
+
+isCarried :: forall kind. UnitMark kind -> Boolean
+isCarried = case _ of
+  Whole Carried _ -> true
+  Part Carried _ -> true
+  _ -> false
 
 type Box = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
 
@@ -199,15 +211,19 @@ sidesOf links name kind =
   into = Array.filter (\l -> l.t == name) links
   out = Array.filter (\l -> l.s == name) links
 
--- | How much of a node's total is of one kind: the law, restated.
-shareOf :: Composition -> Sides -> Number
-shareOf composition sides = case composition of
-  IncomingScaled ->
-    if sides.cameIn > 0.0 then sides.inOfKind * max 1.0 (sides.wentOut / sides.cameIn)
-    else sides.outOfKind
-  IncomingAndArising ->
-    sides.inOfKind + (if sides.wentOut > sides.cameIn then sides.outOfKind * (sides.wentOut - sides.cameIn) / sides.wentOut else 0.0)
-  LargerSide -> if sides.cameIn >= sides.wentOut then sides.inOfKind else sides.outOfKind
+-- | How much of a node's total is of one kind and origin: the law, restated.
+shareOf :: Composition -> Origin -> Sides -> Number
+shareOf composition origin sides = case composition, origin of
+  IncomingAndArising, Carried -> sides.inOfKind
+  IncomingAndArising, Arising ->
+    if sides.wentOut > sides.cameIn then sides.outOfKind * (sides.wentOut - sides.cameIn) / sides.wentOut else 0.0
+  IncomingScaled, Carried -> if sides.cameIn > 0.0 then sides.inOfKind * max 1.0 (sides.wentOut / sides.cameIn) else 0.0
+  IncomingScaled, Arising -> if sides.cameIn > 0.0 then 0.0 else sides.outOfKind
+  LargerSide, Carried ->
+    if sides.cameIn >= sides.wentOut then sides.inOfKind
+    else if sides.cameIn > 0.0 then sides.outOfKind
+    else 0.0
+  LargerSide, Arising -> if sides.cameIn >= sides.wentOut || sides.cameIn > 0.0 then 0.0 else sides.outOfKind
 
 -- | Points along a piece of a wire's line, its two ends among them.
 alongSegment :: WireSegment -> Array Point
@@ -242,6 +258,20 @@ isLaned :: WireCourse -> Boolean
 isLaned = case _ of
   Laned _ -> true
   _ -> false
+
+isOnward :: WireCourse -> Boolean
+isOnward = case _ of
+  Onward _ -> true
+  _ -> false
+
+-- | Two cycles: B back to A, and C back to B.
+twiceBack :: Array (AbacusLink Kind)
+twiceBack =
+  [ link "A" "B" 9.0 Power
+  , link "B" "A" 4.0 Heat
+  , link "B" "C" 5.0 Power
+  , link "C" "B" 2.0 Loss
+  ]
 
 -- | A long link over a column: A to C passes the column B stands in.
 passingOver :: Array (AbacusLink Kind)
@@ -284,7 +314,7 @@ runAbacusTests = do
         in
           if node.total == 0.0 then map _.mark node.units == [ Empty ]
           else if exact < 1.0 then case map _.mark node.units of
-            [ Part _ ] -> true
+            [ Part _ _ ] -> true
             _ -> false
           else Array.length node.units == round exact && all (isWhole <<< _.mark) node.units
     )
@@ -298,7 +328,7 @@ runAbacusTests = do
           Just node ->
             let
               given = through.byKind <#> \share ->
-                { units: wholeOf share.kind node, lower: floor (share.quantity / worthOf config.worth) }
+                { units: wholeOf share.origin share.kind node, lower: floor (share.quantity / worthOf config.worth) }
             in
               all (\kind -> kind.units == kind.lower || kind.units == kind.lower + 1) given
                 && sum (map _.units given) == Array.length node.units
@@ -314,7 +344,7 @@ runAbacusTests = do
             let
               given = through.byKind <#> \share ->
                 let exact = share.quantity / worthOf config.worth
-                in { favoured: wholeOf share.kind node > floor exact, rest: exact - toNumber (floor exact) }
+                in { favoured: wholeOf share.origin share.kind node > floor exact, rest: exact - toNumber (floor exact) }
               favoured = Array.filter _.favoured given
               without = Array.filter (not <<< _.favoured) given
             in
@@ -323,16 +353,16 @@ runAbacusTests = do
 
   -- 5
   let
-    worked = unitMarks (UnitWorth 1.0)
-      [ { kind: Power, quantity: 2.6 }, { kind: Heat, quantity: 1.7 }, { kind: Loss, quantity: 0.7 } ]
+    carried kind amount = { kind, origin: Carried, quantity: amount }
+    worked = unitMarks (UnitWorth 1.0) [ carried Power 2.6, carried Heat 1.7, carried Loss 0.7 ]
   workedFailure <- report "worked by hand: 2.6, 1.7 and 0.7 at 1 a unit are 2, 2 and 1; 2.5 is 3 units; 0.9 is a Part; 0 is Empty"
-    ( worked == [ Whole Power, Whole Power, Whole Heat, Whole Heat, Whole Loss ]
-        && unitMarks (UnitWorth 1.0) [ { kind: Power, quantity: 2.5 } ] == [ Whole Power, Whole Power, Whole Power ]
-        && unitMarks (UnitWorth 1.0) [ { kind: Heat, quantity: 0.5 }, { kind: Loss, quantity: 0.4 } ] == [ Part Heat ]
-        && unitMarks (UnitWorth 1.0) ([] :: Array { kind :: Kind, quantity :: Number }) == [ Empty ]
-        && unitMarks (UnitWorth 5.0) [ { kind: Power, quantity: 0.0 } ] == [ Empty ]
+    ( worked == [ Whole Carried Power, Whole Carried Power, Whole Carried Heat, Whole Carried Heat, Whole Carried Loss ]
+        && unitMarks (UnitWorth 1.0) [ carried Power 2.5 ] == [ Whole Carried Power, Whole Carried Power, Whole Carried Power ]
+        && unitMarks (UnitWorth 1.0) [ carried Heat 0.5, carried Loss 0.4 ] == [ Part Carried Heat ]
+        && unitMarks (UnitWorth 1.0) ([] :: Array { kind :: Kind, origin :: Origin, quantity :: Number }) == [ Empty ]
+        && unitMarks (UnitWorth 5.0) [ carried Power 0.0 ] == [ Empty ]
         -- a worth that cannot be divided by is taken as 1
-        && unitMarks (UnitWorth 0.0) [ { kind: Power, quantity: 3.0 } ] == [ Whole Power, Whole Power, Whole Power ]
+        && unitMarks (UnitWorth 0.0) [ carried Power 3.0 ] == [ Whole Carried Power, Whole Carried Power, Whole Carried Power ]
     )
 
   -- 6
@@ -356,7 +386,7 @@ runAbacusTests = do
           && all (\node -> boxOfNode node `inside` laid.extent) laid.nodes
           && all
             ( \wire -> case wire.course of
-                Onward -> true
+                Onward _ -> true
                 Laned _ -> true
                 TurningBack { under } -> under <= laid.extent.y1 + 1.0e-9 && under >= max wire.from.y wire.to.y
             )
@@ -469,18 +499,29 @@ runAbacusTests = do
   nothingFailure <- report "links of no quantity: their nodes are Empty and unjoined; a wire's line starts and ends at its two ends"
     ( holds (\_ _ laid -> Array.null laid.wires && all (\node -> map _.mark node.units == [ Empty ]) laid.nodes && Array.length laid.nodes == 3) nothing
         && map wirePath (computeLayout (kindedBy _.s [ { s: "A", t: "B", v: 30.0 } ]) (defaultAbacusConfig (UnitWorth 1.0))).wires
-          == [ "M49,7 C59,7 59,7 69,7" ]
+          == [ "M49,7 L49,7 C59,7 59,7 69,7" ]
     )
 
   -- 17
-  compositionFailure <- report "kinds: what comes in, scaled to the total; what goes out where nothing comes in (and the two other compositions)"
-    ( everywhere \links config _ -> throughput config.composition links # all \through ->
-        Array.nub (map _.kind links) # all \kind ->
-          let
-            expected = shareOf config.composition (sidesOf links through.name kind)
-            given = fromMaybe 0.0 (map _.quantity (Array.find (\share -> share.kind == kind) through.byKind))
-          in
-            abs (given - expected) <= 1.0e-9 * max 1.0 expected
+  compositionFailure <- report "kinds: what comes in is carried, at its own amount; what more goes out arises, shared as what goes out is (and the two other compositions)"
+    ( everywhere \links config laid -> throughput config.composition links # all \through ->
+        ( Array.nub (map _.kind links) # all \kind -> [ Carried, Arising ] # all \origin ->
+            let
+              expected = shareOf config.composition origin (sidesOf links through.name kind)
+              given = fromMaybe 0.0 (map _.quantity (Array.find (\share -> share.kind == kind && share.origin == origin) through.byKind))
+            in
+              abs (given - expected) <= 1.0e-9 * max 1.0 expected
+        )
+          -- a node nothing comes into is all arising; one where no more goes out than comes in is all carried
+          && case Array.find (\node -> node.name == through.name) laid.nodes of
+            Nothing -> false
+            Just node ->
+              let
+                cameIn = sum (map quantity (Array.filter (\l -> l.t == node.name) links))
+                wentOut = sum (map quantity (Array.filter (\l -> l.s == node.name) links))
+              in
+                (cameIn > 0.0 || not (any (isCarried <<< _.mark) node.units))
+                  && (wentOut > cameIn || not (any (isArising <<< _.mark) node.units))
     )
 
   -- 18
@@ -490,16 +531,17 @@ runAbacusTests = do
     marksOf name composition = map (map _.mark <<< _.units)
       (Array.find (\node -> node.name == name) (computeLayout arising ((defaultAbacusConfig (UnitWorth 1.0)) { composition = composition })).nodes)
     times = Array.replicate
-  composedFailure <- report "worked by hand: 3 and 1 in, 8 out is 6 and 2 scaled; 3, 1 and 4 arising; 8 by the larger side; a source is what it sends"
-    ( marksOf "N" IncomingScaled == Just (times 6 (Whole Power) <> times 2 (Whole Heat))
-        && marksOf "N" IncomingAndArising == Just (times 4 (Whole Loss) <> times 3 (Whole Power) <> times 1 (Whole Heat))
-        && marksOf "N" LargerSide == Just (times 8 (Whole Loss))
-        && all (\composition -> marksOf "X" composition == Just (times 3 (Whole Power)) && marksOf "Z" composition == Just (times 8 (Whole Loss)))
+  composedFailure <- report "worked by hand: 3 and 1 in, 8 out is 3 and 1 carried and 4 arising; 6 and 2 scaled; 8 by the larger side; a source arises, an end is carried"
+    ( marksOf "N" IncomingAndArising == Just (times 4 (Whole Arising Loss) <> times 3 (Whole Carried Power) <> times 1 (Whole Carried Heat))
+        && map (map _.mark <<< _.units) (Array.find (\node -> node.name == "N") (computeLayout arising (defaultAbacusConfig (UnitWorth 1.0))).nodes) == marksOf "N" IncomingAndArising
+        && marksOf "N" IncomingScaled == Just (times 6 (Whole Carried Power) <> times 2 (Whole Carried Heat))
+        && marksOf "N" LargerSide == Just (times 8 (Whole Carried Loss))
+        && all (\composition -> marksOf "X" composition == Just (times 3 (Whole Arising Power)) && marksOf "Z" composition == Just (times 8 (Whole Carried Loss)))
           [ IncomingScaled, IncomingAndArising, LargerSide ]
     )
 
   -- 19
-  courseFailure <- report "a wire is Laned exactly when lanes are on, it goes forward and its target is two or more columns on; a wire to the next column runs side to side, as without lanes"
+  courseFailure <- report "every wire runs from its source's right side to its target's left; it is Laned exactly when lanes are on, it goes forward and its target is two or more columns on; otherwise it leaves level and crosses in one S"
     ( everywhere \_ config laid -> laid.wires # all \wire ->
         case Array.find (\node -> node.name == wire.source) laid.nodes, Array.find (\node -> node.name == wire.target) laid.nodes of
           Just source, Just target ->
@@ -508,25 +550,39 @@ runAbacusTests = do
               sideToSide = near wire.from.x source.x1 && near wire.from.y ((source.y0 + source.y1) / 2.0)
                 && near wire.to.x target.x0
                 && near wire.to.y ((target.y0 + target.y1) / 2.0)
+              -- the right side of the source's column: no node of that column reaches beyond it
+              columnHolds leaves = laid.nodes # all \node ->
+                node.layer /= source.layer || node.x0 + max (node.x1 - node.x0) (config.nodeMinWidth node.name) <= leaves + 1.0e-9
             in
               isLaned wire.course == long
-                && (turnsBack wire || sideToSide)
+                && sideToSide
                 && case wire.course of
-                  Onward ->
-                    let middle = (wire.from.x + wire.to.x) / 2.0
-                    in wireSegments wire == [ Curved wire.from { x: middle, y: wire.from.y } { x: middle, y: wire.to.y } wire.to ]
-                  Laned { through } -> map _.layer through == Array.range (source.layer + 1) (target.layer - 1)
-                  TurningBack _ -> true
+                  Onward { leaves } ->
+                    let
+                      edge = { x: leaves, y: wire.from.y }
+                      middle = (leaves + wire.to.x) / 2.0
+                    in
+                      columnHolds leaves
+                        && wireSegments wire == [ Straight wire.from edge, Curved edge { x: middle, y: wire.from.y } { x: middle, y: wire.to.y } wire.to ]
+                  Laned { leaves, through } -> columnHolds leaves && map _.layer through == Array.range (source.layer + 1) (target.layer - 1)
+                  TurningBack { down, up, under } ->
+                    columnHolds (down - 1.0e-9) && up < target.x0
+                      && all (\node -> under >= node.y1 + config.labelRoom.below) laid.nodes
           _, _ -> false
     )
 
   -- 20
-  clearFailure <- report "a laned wire's line passes through no node's box and through no node's room for a name"
+  clearFailure <- report "the line of a wire to the next column, of a laned wire and of one that turns back passes through no node's box and through no node's room for a name"
     ( everywhere \_ config laid ->
         let
           kept = laid.nodes >>= keptClear config
+          layerOf name = map _.layer (Array.find (\node -> node.name == name) laid.nodes)
+          promised wire = case wire.course of
+            Onward _ -> map (_ + 1) (layerOf wire.source) == layerOf wire.target
+            Laned _ -> true
+            TurningBack _ -> true
         in
-          Array.filter (isLaned <<< _.course) laid.wires # all \wire ->
+          Array.filter promised laid.wires # all \wire ->
             (wireSegments wire >>= alongSegment) # all \point -> not (any (\box -> within box point) kept)
     )
 
@@ -562,16 +618,33 @@ runAbacusTests = do
               && Array.length (wireSegments wire) == 4
           _ -> false
         _, _ -> false
-        && map _.course (longWire direct) == Just Onward
+        && map (isOnward <<< _.course) (longWire direct) == Just true
         && Array.length over.wires == 3
         && Array.length (Array.filter (isLaned <<< _.course) over.wires) == 1
+    )
+
+  -- 23
+  let
+    back = computeLayout twiceBack ((defaultAbacusConfig (UnitWorth 1.0)) { labelRoom = { above: 0.0, below: 12.0 } })
+    unders = Array.mapMaybe
+      ( \wire -> case wire.course of
+          TurningBack { under } -> Just (Tuple (wire.source <> wire.target) under)
+          _ -> Nothing
+      )
+      back.wires
+    lowest = Array.foldl (\acc node -> max acc (node.y1 + 12.0)) 0.0 back.nodes
+  channelFailure <- report "worked by hand: two wires that turn back have a channel each, 16 and 21 below the lowest name, and the first runs out to the left of the first column"
+    ( map (\(Tuple name under) -> Tuple name (near under (lowest + 16.0) || near under (lowest + 21.0))) unders == [ Tuple "BA" true, Tuple "CB" true ]
+        && (Array.nub (map (\(Tuple _ under) -> under) unders) # Array.length) == 2
+        && back.extent.x0 < 0.0
+        && back.extent.y1 >= lowest + 21.0 - 1.0e-9
     )
 
   let
     failures = Array.length $ Array.filter identity
       [ totalFailure, countFailure, shareFailure, remainderFailure, workedFailure, unitsApartFailure, insideFailure, nodesApartFailure
       , gridFailure, sankeyFailure, wireFailure, acyclicFailure, cyclicFailure, selfFailure, niceFailure, nothingFailure
-      , compositionFailure, composedFailure, courseFailure, clearFailure, heldFailure, laneFailure
+      , compositionFailure, composedFailure, courseFailure, clearFailure, heldFailure, laneFailure, channelFailure
       ]
   log $ "\nAbacus tests: " <> show (abacusTestCount - failures) <> "/" <> show abacusTestCount <> " passed"
   pure failures

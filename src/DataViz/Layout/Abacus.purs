@@ -23,19 +23,21 @@
 -- | **The laws** (the test suite holds the layout to each):
 -- |
 -- | - *A node's total* is the larger of what comes in and what goes out.
--- | - *A node's kinds* (`Composition`; `IncomingScaled` unless told
--- |   otherwise). If anything comes in, the kinds are those of what comes
--- |   in, and a kind's quantity is what came in of it times
--- |   `total / incoming` (so 1 unless more goes out than comes in). If
--- |   nothing comes in, they are the kinds of what goes out. Either way the
--- |   kinds' quantities sum to the total.
+-- | - *A node's kinds, and what arises* (`Composition`;
+-- |   `IncomingAndArising` unless told otherwise). What comes in, by kind,
+-- |   is in the node at its own amount, `Carried`. If more goes out than
+-- |   comes in, the rest (`outgoing - incoming`) arises in the node: a kind
+-- |   has `rest * (outgoing of that kind / outgoing)` of it, `Arising`. So
+-- |   the quantities sum to the total, a node that nothing comes into is
+-- |   all `Arising`, and a node where no more goes out than comes in is all
+-- |   `Carried`.
 -- | - *How many units.* With `n = total / worth`: a total of nothing is one
--- |   `Empty`; `0 < n < 1` is one `Part`, of the node's largest kind;
+-- |   `Empty`; `0 < n < 1` is one `Part`, of the node's largest share;
 -- |   otherwise the node has `round n` units, all `Whole` (a half rounds
 -- |   up).
 -- | - *Which kinds get them.* Those `round n` units are shared out by
--- |   largest remainder: a kind of quantity `q`, worth `w = q / worth`
--- |   units, gets `floor w` or `floor w + 1` of them, the extra ones going
+-- |   largest remainder: a share (a kind, carried or arising) of quantity
+-- |   `q`, worth `w = q / worth` units, gets `floor w` or `floor w + 1` of them, the extra ones going
 -- |   to the kinds with the largest fractions `w - floor w` (of two equal
 -- |   fractions, to the larger kind). So the kinds' units sum to the
 -- |   node's, and no kind is more than one unit from its share. A kind
@@ -44,16 +46,24 @@
 -- |   around the node's units; no two units of a node overlap; no two nodes
 -- |   overlap.
 -- | - *Wires.* One for each ordered pair of different nodes that links of a
--- |   quantity join. It turns back exactly when the Sankey set those links
+-- |   quantity join, from the right side of its source to the left side of
+-- |   its target. It turns back exactly when the Sankey set those links
 -- |   aside as back-edges, so an input with no cycle has none that do. A
 -- |   link from a node to itself is no wire: its node `returnsToItself`.
--- | - *Lanes* (`Lanes`; on unless told otherwise). A wire that goes forward
--- |   to the next column is `Onward`, from its source's right side to its
--- |   target's left, with or without lanes. One that passes over one or
--- |   more columns is `Laned`: it has a lane in each column it passes, and
--- |   its line (`wireSegments`) goes through no node's box and through no
--- |   node's room for a name (`labelRoom`, `nodeMinWidth`). The extent
--- |   holds every wire's line.
+-- | - *A wire's line keeps clear* (`wireSegments`). Every wire first runs
+-- |   level to the right side of its source's column. The line of a wire
+-- |   to the next column (`Onward`), of a wire with lanes (`Laned`: one
+-- |   that passes over one or more columns, when `lanes` are on, as they
+-- |   are unless told otherwise) and of a wire that turns back
+-- |   (`TurningBack`: down the space after its source's column, along a
+-- |   channel of its own below every node, up the space before its
+-- |   target's column) goes through no node's box and through no node's
+-- |   room for a name (`labelRoom`, `nodeMinWidth`). Not promised: two
+-- |   wires may cross, or run together, in the space between columns;
+-- |   with `WithoutLanes` a wire over a column goes straight through it;
+-- |   and a caller's `nodeLayer` can put a forward wire's target in its
+-- |   source's column or before it, where nothing is promised either.
+-- | - *The extent holds every wire's line.*
 -- |
 -- | ```purescript
 -- | let links = kindedBy _.s rows                     -- a kind for each row
@@ -81,13 +91,13 @@ import Data.Int (ceil, floor, round, toNumber)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
-import Data.Number (isFinite, log, pow)
+import Data.Number (abs, isFinite, log, pow)
 import Data.Number.Format (toString)
 import Data.Ord.Down (Down(..))
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import DataViz.Layout.Abacus.Types (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, AbacusUnit, AbacusWire, Composition(..), Extent, KindQuantity, LabelRoom, LaneSlot, Lanes(..), Point, Tally(..), Throughput, UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), defaultAbacusConfig, kindedBy, ofOneKind, turnsBack, worthOf)
-import DataViz.Layout.Sankey.BackEdge (backEdges)
+import DataViz.Layout.Abacus.Types (AbacusConfig, AbacusLayout, AbacusLink, AbacusNode, AbacusUnit, AbacusWire, Composition(..), Extent, KindQuantity, LabelRoom, LaneSlot, Lanes(..), Origin(..), Point, Tally(..), Throughput, UnitMark(..), UnitWorth(..), WireCourse(..), WireSegment(..), defaultAbacusConfig, kindedBy, ofOneKind, turnsBack, worthOf)
+import DataViz.Layout.Sankey.BackEdge (backEdges, routeUnder)
 import DataViz.Layout.Sankey.Compute (computeLayoutWithConfig)
 import DataViz.Layout.Sankey.Lanes (computeLayoutWithLanes, laneOf)
 
@@ -129,28 +139,35 @@ throughput composition links = names <#> \name ->
   side :: Map String (Map kind Number) -> String -> Map kind Number
   side sides name = fromMaybe Map.empty (Map.lookup name sides)
 
-  largestFirst :: Map kind Number -> Array (KindQuantity kind)
+  largestFirst :: Map (Tuple kind Origin) Number -> Array (KindQuantity kind)
   largestFirst byKind =
-    (Map.toUnfoldable byKind :: Array (Tuple kind Number))
-      # map (\(Tuple kind quantity) -> { kind, quantity })
+    (Map.toUnfoldable byKind :: Array (Tuple (Tuple kind Origin) Number))
+      # map (\(Tuple (Tuple kind origin) quantity) -> { kind, origin, quantity })
       # filter (\share -> share.quantity > 0.0)
-      # sortBy (comparing (\share -> Tuple (Down share.quantity) (Map.lookup share.kind firstNamed)))
+      # sortBy (comparing (\share -> Tuple (Down share.quantity) (Tuple (Map.lookup share.kind firstNamed) share.origin)))
 
--- | A node's total by kind, from what comes in and what goes out of it,
--- | each by kind. See `Composition`.
-composed :: forall kind. Ord kind => Composition -> Map kind Number -> Map kind Number -> Map kind Number
+-- | A node's total by kind and origin, from what comes in and what goes
+-- | out of it, each by kind. See `Composition`.
+composed :: forall kind. Ord kind => Composition -> Map kind Number -> Map kind Number -> Map (Tuple kind Origin) Number
 composed composition into out = case composition of
-  LargerSide -> if cameIn >= wentOut then into else out
-  IncomingScaled
-    | not (cameIn > 0.0) -> out
-    | wentOut > cameIn -> map (_ * (wentOut / cameIn)) into
-    | otherwise -> into
   IncomingAndArising
-    | wentOut > cameIn -> Map.unionWith (+) into (map (_ * ((wentOut - cameIn) / wentOut)) out)
-    | otherwise -> into
+    | wentOut > cameIn -> Map.union (being Carried into) (being Arising (map (_ * ((wentOut - cameIn) / wentOut)) out))
+    | otherwise -> being Carried into
+  IncomingScaled
+    | not (cameIn > 0.0) -> being Arising out
+    | wentOut > cameIn -> being Carried (map (_ * (wentOut / cameIn)) into)
+    | otherwise -> being Carried into
+  LargerSide
+    | cameIn >= wentOut -> being Carried into
+    | cameIn > 0.0 -> being Carried out
+    | otherwise -> being Arising out
   where
   cameIn = sum into
   wentOut = sum out
+
+  being :: Origin -> Map kind Number -> Map (Tuple kind Origin) Number
+  being origin byKind = Map.fromFoldable
+    (map (\(Tuple kind quantity) -> Tuple (Tuple kind origin) quantity) (Map.toUnfoldable byKind :: Array (Tuple kind Number)))
 
 -- ============================================================================
 -- A node's units
@@ -168,8 +185,8 @@ unitMarks :: forall kind. UnitWorth -> Array (KindQuantity kind) -> Array (UnitM
 unitMarks unitWorth byKind = case byKind of
   [] -> [ Empty ]
   _ | not (total > 0.0) -> [ Empty ]
-  _ | total / worth < 1.0 -> take 1 (map (Part <<< _.kind) byKind)
-  _ -> concat (shares <#> \share -> replicate (share.whole + (if Set.member share.place favoured then 1 else 0)) (Whole share.kind))
+  _ | total / worth < 1.0 -> take 1 (map (\share -> Part share.origin share.kind) byKind)
+  _ -> concat (shares <#> \share -> replicate (share.whole + (if Set.member share.place favoured then 1 else 0)) (Whole share.origin share.kind))
   where
   worth = soundWorth unitWorth
   total = sum (map _.quantity byKind)
@@ -179,7 +196,7 @@ unitMarks unitWorth byKind = case byKind of
       exact = share.quantity / worth
       whole = floor exact
     in
-      { kind: share.kind, place, whole, rest: exact - toNumber whole }
+      { kind: share.kind, origin: share.origin, place, whole, rest: exact - toNumber whole }
 
   -- the units that whole shares leave over go to the largest remainders
   left = round (total / worth) - sum (map _.whole shares)
@@ -227,9 +244,10 @@ computeLayout links config =
   , extent:
       { x0: config.origin.x
       , y0: config.origin.y
-      , x1: placing.right
-      , y1: foldl (\acc wire -> max acc (lowestOf wire)) placing.bottom wires
+      , x1: foldl (\acc wire -> max acc (reachOf wire).right) placing.right wires
+      , y1: foldl (\acc wire -> max acc (reachOf wire).bottom) placing.bottom wires
       }
+      { x0 = foldl (\acc wire -> min acc (reachOf wire).left) config.origin.x wires }
   }
   where
   -- the Sankey of the same rows: its columns, its order, its back-edges,
@@ -326,12 +344,23 @@ computeLayout links config =
   byName = Map.fromFoldable (map (\node -> Tuple node.name node) placing.placed)
   nodes = mapMaybe (\sankeyNode -> Map.lookup sankeyNode.name byName) sankey.nodes
 
+  -- a channel under everything for each wire that turns back, in input order
+  channels = Map.fromFoldable
+    ( map (\routed -> Tuple routed.backEdge.index routed.channel)
+        ( routeUnder { top: placing.bottom + dip, gap: max 0.0 config.backWireGap }
+            (map (_ { width = 0.0 }) (filter (\backEdge -> Set.member backEdge.index leading) sankey.backEdges))
+        ).routed
+    )
+  dip = max 0.0 config.backWireDip
+  halfGap = max 0.0 config.layerGap / 2.0
+
   wires = joined.pairs # mapMaybe \pair@(Tuple sourceName targetName) -> ado
     together <- Map.lookup pair joined.byPair
     source <- Map.lookup sourceName byName
     target <- Map.lookup targetName byName
     in
       let
+        leaves = fromMaybe source.x1 (Map.lookup source.layer placing.sides)
         onward =
           { source: sourceName
           , target: targetName
@@ -339,23 +368,28 @@ computeLayout links config =
           , kind: together.kind
           , from: { x: source.x1, y: (source.y0 + source.y1) / 2.0 }
           , to: { x: target.x0, y: (target.y0 + target.y1) / 2.0 }
-          , course: Onward
+          , course: Onward { leaves }
           }
         through = fromMaybe [] (head together.links >>= \place -> Map.lookup place placing.slots)
+        down = leaves + halfGap
+        up = target.x0 - halfGap
       in
-        if any (\place -> Set.member place setAside) together.links then
-          let
-            from = { x: (source.x0 + source.x1) / 2.0, y: source.y1 + config.labelRoom.below }
-            to = { x: (target.x0 + target.x1) / 2.0, y: target.y1 + config.labelRoom.below }
-          in
-            onward { from = from, to = to, course = TurningBack { under: max from.y to.y + config.backWireDip } }
+        if any (\place -> Set.member place setAside) together.links then onward
+          { course = TurningBack
+              { down
+              , up
+              , under: fromMaybe (placing.bottom + dip) (head together.links >>= \place -> Map.lookup place channels)
+              , turn: min (min halfGap (dip / 2.0)) (abs (down - up) / 2.0)
+              }
+          }
         else if null through then onward
-        else onward { course = Laned { leaves: fromMaybe source.x1 (Map.lookup source.layer placing.sides), through } }
+        else onward { course = Laned { leaves, through } }
 
-  lowestOf wire = case wire.course of
-    Onward -> max wire.from.y wire.to.y
-    Laned { through } -> foldl (\acc slot -> max acc slot.y) (max wire.from.y wire.to.y) through
-    TurningBack { under } -> under
+  -- how far a wire's line reaches beyond its two ends
+  reachOf wire = case wire.course of
+    Onward _ -> { left: wire.from.x, right: wire.to.x, bottom: max wire.from.y wire.to.y }
+    Laned { through } -> { left: wire.from.x, right: wire.to.x, bottom: foldl (\acc slot -> max acc slot.y) (max wire.from.y wire.to.y) through }
+    TurningBack { down, up, under } -> { left: min up down, right: max up down, bottom: under }
 
 -- ============================================================================
 -- A unit's worth
@@ -388,16 +422,18 @@ niceWorthFor most links = niceWorth most (fromMaybe 0.0 (maximum (map _.total (t
 -- Drawing a wire
 -- ============================================================================
 
--- | A wire's line, piece by piece. `Onward`: one S from its source's side
--- | to its target's. `Laned`: level to the edge of its source's column,
--- | then an S across each space between columns and level through each
--- | lane, and a last S into its target's side. `TurningBack`: one curve
--- | down from under its source and up to under its target, dipping towards
--- | `under`.
+-- | A wire's line, piece by piece. Every wire starts level, to the right
+-- | side of its source's column. `Onward`: then one S across to its
+-- | target's side. `Laned`: then an S across each space between columns
+-- | and level through each lane, and a last S into its target's side.
+-- | `TurningBack`: on to `down`, down to the channel at `under`, along it
+-- | to `up`, up, and level into its target's side, each of the four turns
+-- | rounded by `turn`.
 wireSegments :: forall kind. AbacusWire kind -> Array WireSegment
 wireSegments wire = case wire.course of
-  Onward -> [ across wire.from wire.to ]
-  TurningBack { under } -> [ Curved wire.from { x: wire.from.x, y: under } { x: wire.to.x, y: under } wire.to ]
+  Onward { leaves } ->
+    let edge = { x: leaves, y: wire.from.y }
+    in [ Straight wire.from edge, across edge wire.to ]
   Laned { leaves, through } ->
     let
       edge = { x: leaves, y: wire.from.y }
@@ -411,10 +447,33 @@ wireSegments wire = case wire.course of
         through
     in
       snoc laned.segments (across laned.at wire.to)
+  TurningBack { down, up, under, turn } ->
+    let
+      along = if up < down then -turn else turn
+      beforeDown = { x: down - turn, y: wire.from.y }
+      afterDown = { x: down, y: wire.from.y + turn }
+      beforeChannel = { x: down, y: under - turn }
+      onChannel = { x: down + along, y: under }
+      offChannel = { x: up - along, y: under }
+      afterChannel = { x: up, y: under - turn }
+      beforeTarget = { x: up, y: wire.to.y + turn }
+      level = { x: up + turn, y: wire.to.y }
+    in
+      [ Straight wire.from beforeDown
+      , rounded beforeDown { x: down, y: wire.from.y } afterDown
+      , Straight afterDown beforeChannel
+      , rounded beforeChannel { x: down, y: under } onChannel
+      , Straight onChannel offChannel
+      , rounded offChannel { x: up, y: under } afterChannel
+      , Straight afterChannel beforeTarget
+      , rounded beforeTarget { x: up, y: wire.to.y } level
+      , Straight level wire.to
+      ]
   where
   across from to =
     let middle = (from.x + to.x) / 2.0
     in Curved from { x: middle, y: from.y } { x: middle, y: to.y } to
+  rounded from corner to = Curved from corner corner to
 
 -- | A wire's line as an SVG path, to be stroked thin.
 wirePath :: forall kind. AbacusWire kind -> String
