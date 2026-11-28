@@ -2,7 +2,7 @@
 
 Pure PureScript implementations of layout algorithms for hierarchies and flow diagrams.
 
-Live interactive demo can be seen as part of the [suite of Hylograph library demos](https://afcondon.github.io/purescript-hylograph-demos/). Click the screenshot below for the **Layout Gallery**.
+**Live demo: the [Layout Gallery](https://afcondon.github.io/purescript-hylograph-demos/layout/)**, every layout in this library drawn interactively. It is one of the [suite of Hylograph library demos](https://afcondon.github.io/purescript-hylograph-demos/).
 
 [![Layout Gallery Demo](https://afcondon.github.io/purescript-hylograph-demos/thumbnails/layout.jpg)](https://afcondon.github.io/purescript-hylograph-demos/layout/)
 
