@@ -1,0 +1,210 @@
+-- | DataViz.Layout.Abacus.Types
+-- |
+-- | The types of the abacus diagram: a flow drawn with counted units inside
+-- | each node where a Sankey has ribbons of a width. See
+-- | `DataViz.Layout.Abacus` for the layout and its laws.
+module DataViz.Layout.Abacus.Types
+  ( AbacusLink
+  , kindedBy
+  , ofOneKind
+  , UnitWorth(..)
+  , worthOf
+  , Tally(..)
+  , LabelRoom
+  , AbacusConfig
+  , defaultAbacusConfig
+  , KindQuantity
+  , Throughput
+  , UnitMark(..)
+  , AbacusUnit
+  , AbacusNode
+  , Point
+  , WireCourse(..)
+  , AbacusWire
+  , turnsBack
+  , Extent
+  , AbacusLayout
+  ) where
+
+import Prelude
+
+import DataViz.Layout.Sankey.Types (LinkCSVRow, SankeyConfig, defaultSankeyConfig)
+
+-- | A link: a Sankey's row (`s`, `t`, `v`) and the kind of what flows along
+-- | it. A quantity below zero counts as none.
+type AbacusLink kind = { s :: String, t :: String, v :: Number, kind :: kind }
+
+-- | A Sankey's rows, each given a kind.
+kindedBy :: forall kind. (LinkCSVRow -> kind) -> Array LinkCSVRow -> Array (AbacusLink kind)
+kindedBy kindOf = map \row -> { s: row.s, t: row.t, v: row.v, kind: kindOf row }
+
+-- | A Sankey's rows where nothing tells one flow from another.
+ofOneKind :: Array LinkCSVRow -> Array (AbacusLink Unit)
+ofOneKind = kindedBy (const unit)
+
+-- | What one unit is worth, in the measure of the links' quantities. It is
+-- | the reader's choice, as a map's scale is; `niceWorth` gives a default.
+newtype UnitWorth = UnitWorth Number
+
+derive instance eqUnitWorth :: Eq UnitWorth
+derive instance ordUnitWorth :: Ord UnitWorth
+instance showUnitWorth :: Show UnitWorth where
+  show (UnitWorth worth) = "UnitWorth " <> show worth
+
+worthOf :: UnitWorth -> Number
+worthOf (UnitWorth worth) = worth
+
+-- | Whether units are set in groups, so that many can still be counted.
+-- | `TalliedBy { every, gap }`: after every `every` units, across and down,
+-- | `gap` more is left than between two units of one group.
+data Tally
+  = Untallied
+  | TalliedBy { every :: Int, gap :: Number }
+
+derive instance eqTally :: Eq Tally
+
+-- | Room kept clear around a node's units for what the caller writes there
+-- | (a name, a sign): `above` the first line of units and `below` the last.
+type LabelRoom = { above :: Number, below :: Number }
+
+-- | `worth`: what one unit is worth. `unitsPerLine`: how many units to a
+-- | line before the next line starts. `unitSize`: a unit's side. `unitGap`:
+-- | between one unit and the next, across and down. `tally`: grouping.
+-- |
+-- | `nodeGap`: between one node and the next below it (beyond the label
+-- | room). `layerGap`: between the widest node of one column and the left of
+-- | the next column. `labelRoom`: see `LabelRoom`. `nodeMinWidth`: a node's
+-- | least width in its column, by name (room for its label); the units keep
+-- | to the left of it. `backWireDip`: how far a wire that turns back dips
+-- | below the lower of its two nodes.
+-- |
+-- | `origin`: the top left corner of the picture.
+-- |
+-- | `sankey`: the Sankey layout that says which column a node is in, the
+-- | order of the nodes down a column, and which links turn back. Its
+-- | `alignment`, `nodeLayer` and `nodeSort` mean here what they mean there.
+-- | Its sizes (`extent`, `nodeWidth`, `nodePadding`) reach the abacus only
+-- | through the order that the Sankey's relaxation settles on.
+type AbacusConfig =
+  { worth :: UnitWorth
+  , unitsPerLine :: Int
+  , unitSize :: Number
+  , unitGap :: Number
+  , tally :: Tally
+  , nodeGap :: Number
+  , layerGap :: Number
+  , labelRoom :: LabelRoom
+  , nodeMinWidth :: String -> Number
+  , backWireDip :: Number
+  , origin :: Point
+  , sankey :: SankeyConfig
+  }
+
+-- | Ten units to a line, each 4 square and 1 apart, in no groups; columns 20
+-- | apart, nodes 12 apart with no room kept for labels; the Sankey's own
+-- | defaults for a chart 960 by 600.
+defaultAbacusConfig :: UnitWorth -> AbacusConfig
+defaultAbacusConfig worth =
+  { worth
+  , unitsPerLine: 10
+  , unitSize: 4.0
+  , unitGap: 1.0
+  , tally: Untallied
+  , nodeGap: 12.0
+  , layerGap: 20.0
+  , labelRoom: { above: 0.0, below: 0.0 }
+  , nodeMinWidth: const 0.0
+  , backWireDip: 16.0
+  , origin: { x: 0.0, y: 0.0 }
+  , sankey: defaultSankeyConfig 960.0 600.0
+  }
+
+type KindQuantity kind = { kind :: kind, quantity :: Number }
+
+-- | What passes through a node: `total` is the larger of what comes in and
+-- | what goes out (what comes in, when they are equal), and `byKind` is that
+-- | side by kind, the largest first (kinds of equal quantity in the order
+-- | the links first name them).
+type Throughput kind = { name :: String, total :: Number, byKind :: Array (KindQuantity kind) }
+
+-- | What a unit says. `Whole`: one unit's worth of a kind. `Part`: an amount
+-- | of that kind which is more than nothing and less than one unit; drawn
+-- | smaller. `Empty`: nothing; drawn open.
+data UnitMark kind
+  = Whole kind
+  | Part kind
+  | Empty
+
+derive instance eqUnitMark :: Eq kind => Eq (UnitMark kind)
+derive instance functorUnitMark :: Functor UnitMark
+instance showUnitMark :: Show kind => Show (UnitMark kind) where
+  show = case _ of
+    Whole kind -> "(Whole " <> show kind <> ")"
+    Part kind -> "(Part " <> show kind <> ")"
+    Empty -> "Empty"
+
+-- | A unit's place: its top left corner and its side. A `Part` and an
+-- | `Empty` have the same place as a `Whole`; drawing them smaller or open
+-- | is the caller's.
+type AbacusUnit kind = { x :: Number, y :: Number, size :: Number, mark :: UnitMark kind }
+
+-- | A node. Its box (`x0`, `y0`, `x1`, `y1`) is exactly the box around its
+-- | units. `layer`: its column, as the Sankey numbers them. `total`: see
+-- | `Throughput`. `returnsToItself`: some link of a quantity runs from this
+-- | node to itself; it is drawn as a mark on the node and has no wire.
+type AbacusNode kind =
+  { name :: String
+  , layer :: Int
+  , x0 :: Number
+  , y0 :: Number
+  , x1 :: Number
+  , y1 :: Number
+  , total :: Number
+  , units :: Array (AbacusUnit kind)
+  , returnsToItself :: Boolean
+  }
+
+type Point = { x :: Number, y :: Number }
+
+-- | How a wire runs. `Onward`: from the right side of its source to the
+-- | left side of its target. `TurningBack`: it closes a cycle (the Sankey
+-- | set it aside as a back-edge), and runs from under its source to under
+-- | its target, no lower than `under`.
+data WireCourse
+  = Onward
+  | TurningBack { under :: Number }
+
+derive instance eqWireCourse :: Eq WireCourse
+
+-- | A wire says only that two nodes are joined, and which way: there is one
+-- | for each pair of different nodes that links of a quantity join in one
+-- | direction, however many such links there are. `links`: their places in
+-- | the input. `kind`: the kind of the largest of them. `from`, `to`: its
+-- | two ends.
+type AbacusWire kind =
+  { source :: String
+  , target :: String
+  , links :: Array Int
+  , kind :: kind
+  , from :: Point
+  , to :: Point
+  , course :: WireCourse
+  }
+
+turnsBack :: forall kind. AbacusWire kind -> Boolean
+turnsBack wire = case wire.course of
+  Onward -> false
+  TurningBack _ -> true
+
+type Extent = { x0 :: Number, y0 :: Number, x1 :: Number, y1 :: Number }
+
+-- | `nodes`: in the order the links first name them (the Sankey's order).
+-- | `wires`: in the order the links first join each pair. `worth`: what a
+-- | unit is worth, to be said beside the picture. `extent`: the box around
+-- | everything, label room and the wires that turn back included.
+type AbacusLayout kind =
+  { nodes :: Array (AbacusNode kind)
+  , wires :: Array (AbacusWire kind)
+  , worth :: UnitWorth
+  , extent :: Extent
+  }
