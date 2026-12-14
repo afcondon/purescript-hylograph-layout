@@ -729,7 +729,7 @@
       }
     },
     "extra_packages": {
-      "hylograph-graph": "0.3.1"
+      "hylograph-graph": "0.3.2"
     }
   },
   "packages": {
@@ -1092,8 +1092,8 @@
     },
     "hylograph-graph": {
       "type": "registry",
-      "version": "0.3.1",
-      "integrity": "sha256-T0HDWtlXScHC4AHsMsM5VPIBlvdWRaY02w1wOYvcT54=",
+      "version": "0.3.2",
+      "integrity": "sha256-j8zZNmuSzYWxPlHaO7DQaqKb0ehNAQK+nDgTuGXw7p4=",
       "dependencies": [
         "arrays",
         "either",
