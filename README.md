@@ -46,6 +46,22 @@ positioned = tree config myTree
 -- Each node now has x, y coordinates
 ```
 
+### Size-aware tree
+
+For nodes of different sizes (shapes, tables, captions), `treeSizedNatural`
+lays the tree out in the sizes' own units and reports the extent, so the
+result is drawn with a `viewBox` of the extent and nothing is cut off:
+
+```purescript
+import DataViz.Layout.Hierarchy.Tree (treeSizedNatural)
+
+laid = treeSizedNatural { siblingGap: 10.0, layerGap: 24.0 } (\node -> node.size) myTree
+-- laid.tree: each node's x, y is its centre; laid.extent: left, top, width, height
+```
+
+`treeSized` instead stretches the node centres to a given width; see its
+documentation for what that does.
+
 ## Modules
 
 - `DataViz.Layout.Hierarchy.Tree` - Tree layout

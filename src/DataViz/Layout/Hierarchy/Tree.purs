@@ -20,6 +20,9 @@ module DataViz.Layout.Hierarchy.Tree
   -- * Size-aware layout
   , NodeSize
   , treeSized
+  , NaturalTreeConfig
+  , TreeExtent
+  , treeSizedNatural
   ) where
 
 import Prelude
@@ -587,7 +590,7 @@ sortByHeight t =
 -- | Height affects vertical layer spacing (each layer uses max height at that depth)
 type NodeSize = { width :: Number, height :: Number }
 
--- | Size-aware tree layout for heterogeneous nodes
+-- | Size-aware tree layout for heterogeneous nodes, stretched to a width.
 -- |
 -- | Unlike the standard `tree` function which assumes uniform node sizes,
 -- | this variant uses a sizing function to query each node's dimensions.
@@ -596,6 +599,34 @@ type NodeSize = { width :: Number, height :: Number }
 -- | - Contours track node edges (center ± width/2), not centers
 -- | - Layer y-positions based on accumulated max heights, not uniform spacing
 -- | - minSeparation becomes pure gap between node edges
+-- |
+-- | **What it does with `size.width`.** After spacing the nodes by their
+-- | widths, it stretches the node *centres* linearly so that the leftmost
+-- | and rightmost centres land at exactly `-size.width / 2` and
+-- | `+size.width / 2`. The size-aware spacing survives only up to that
+-- | factor, so:
+-- | - a `size.width` smaller than the tree's natural width makes nodes
+-- |   overlap, and a larger one spreads them out;
+-- | - the outermost nodes extend half their own width beyond
+-- |   `±size.width / 2`, so a drawing sized to `size.width` cuts them off;
+-- | - y is not stretched (layers are stacked in the same units as the node
+-- |   heights), so the two axes are on different scales unless the stretch
+-- |   happens to be 1;
+-- | - `size.height`, `separation` and `layerScale` are not used.
+-- |
+-- | Also:
+-- | - each layer's centre is placed below the previous one's by the previous
+-- |   layer's tallest node plus `layerSeparation`, which leaves less than the
+-- |   gap, or an overlap, when a deeper layer's nodes are taller;
+-- | - siblings are cleared only against their immediate neighbour, so two
+-- |   subtrees that meet only below a narrow sibling between them are spaced
+-- |   as if they did not meet at all: after the stretch that shows as an
+-- |   overlap, or, if the width is raised until it does not, as width the
+-- |   rest of the tree did not need.
+-- |
+-- | This is kept as it is because callers depend on it. For a layout whose
+-- | coordinates are the node sizes' own units, with no node outside a
+-- | reported extent, use `treeSizedNatural`.
 -- |
 -- | Example for a tree with circles and tables:
 -- | ```purescript
@@ -831,3 +862,161 @@ scaleToPixelsSized config _getSize maxHeights inputTree =
       in mkTree (val { x = scaleX val.x, y = getY val.depth }) (map go cs)
   in
     go inputTree
+
+-- =============================================================================
+-- Natural size-aware layout
+-- =============================================================================
+
+-- | Gaps for `treeSizedNatural`, in the units of the node sizes.
+-- |
+-- | - `siblingGap`: the least horizontal gap between the edges of any two
+-- |   nodes on one layer.
+-- | - `layerGap`: the vertical gap between one layer's band and the next,
+-- |   where a layer's band is as tall as its tallest node.
+type NaturalTreeConfig =
+  { siblingGap :: Number
+  , layerGap :: Number
+  }
+
+-- | The box that every laid-out node fits in, edges included.
+type TreeExtent =
+  { left :: Number
+  , top :: Number
+  , width :: Number
+  , height :: Number
+  }
+
+-- | Size-aware tidy tree in the node sizes' own units, with its extent.
+-- |
+-- | Nothing is stretched: x and y are in the same units as the sizes the
+-- | function returns, so the result can be drawn as it is (a `viewBox` of
+-- | the extent fits it exactly) and both axes share one scale.
+-- |
+-- | - Each node's `(x, y)` is its centre. The root's centre is at `x = 0`;
+-- |   the top of the first layer's band is at `y = 0`.
+-- | - On every layer, no two nodes come closer than `siblingGap`, edge to
+-- |   edge. Every sibling subtree is cleared against all the subtrees
+-- |   already placed to its left, not only its neighbour; when a subtree has
+-- |   to move right past several, the ones between are spread evenly (as in
+-- |   `tree`).
+-- | - Each layer is a band as tall as its tallest node, its nodes centred in
+-- |   it; consecutive bands are `layerGap` apart, so nodes on different
+-- |   layers never overlap.
+-- | - `extent` is the bounding box of every node's box.
+-- |
+-- | ```purescript
+-- | laid = treeSizedNatural { siblingGap: 10.0, layerGap: 24.0 } nodeSize myTree
+-- | -- viewBox: laid.extent.left laid.extent.top laid.extent.width laid.extent.height
+-- | ```
+treeSizedNatural
+  :: forall r
+   . NaturalTreeConfig
+  -> ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
+  -> Tree { x :: Number, y :: Number, depth :: Int | r }
+  -> { tree :: Tree { x :: Number, y :: Number, depth :: Int | r }, extent :: TreeExtent }
+treeSizedNatural config getSize inputTree =
+  let
+    withDepth = addDepth 0 inputTree
+    rendered = renderNatural config.siblingGap getSize withDepth
+    -- petrify adds the root's own offset; start from its negation so that
+    -- the root's centre is at x = 0.
+    rootOffset = case head rendered of
+      Tuple offset _ -> offset.offset
+    across = petrify (negate rootOffset) rendered
+    centres = layerCentres config.layerGap (computeMaxHeights getSize across)
+    placed = map (\node -> node { y = fromMaybe 0.0 (Map.lookup node.depth centres) }) across
+  in
+    { tree: placed, extent: extentOfLayout getSize placed }
+
+-- | Bottom-up pass for `treeSizedNatural`: edge contours, every sibling
+-- | placed against all those already placed.
+-- |
+-- | `placeSiblings` starts each child one separation from its neighbour's
+-- | *centre* and clears only the levels below the sibling roots, which is
+-- | right for the centre contours of `tree`. With edge contours every level
+-- | must clear, the roots' own included, so each child is given a level of
+-- | zero width above its root: the roots become the first level cleared.
+renderNatural
+  :: forall r
+   . Number
+  -> ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
+  -> Tree { x :: Number, y :: Number, depth :: Int | r }
+  -> Tree (Tuple { offset :: Number } { x :: Number, y :: Number, depth :: Int | r })
+renderNatural gap getSize inputTree = case go inputTree of
+  Tuple laid _ -> laid
+  where
+  go
+    :: Tree { x :: Number, y :: Number, depth :: Int | r }
+    -> Tuple (Tree (Tuple { offset :: Number } { x :: Number, y :: Number, depth :: Int | r })) Contours
+  go subtree =
+    let
+      value = head subtree
+      width = (getSize value).width
+    in
+      case tail subtree of
+        Nil -> Tuple (mkTree (Tuple { offset: 0.0 } value) Nil) (sizedContours width)
+        children ->
+          let
+            results = map go children
+            childTrees = map (\(Tuple laid _) -> laid) results
+            childContours = map (\(Tuple _ contours) -> contours) results
+            raised = map
+              (\(Contours contours) -> Contours { left: Cons 0.0 contours.left, right: Cons 0.0 contours.right })
+              (Array.fromFoldable childContours)
+            positions = placeSiblings (Array.replicate (Array.length raised - 1) gap) raised
+            parentOffset =
+              (fromMaybe 0.0 (Array.head positions) + fromMaybe 0.0 (Array.last positions)) / 2.0
+            relative = fromFoldable (map (\position -> position - parentOffset) positions)
+            moved = zipWith
+              (\laid offset -> case head laid of
+                  Tuple _ original -> mkTree (Tuple { offset } original) (tail laid)
+              )
+              childTrees
+              relative
+          in
+            Tuple
+              (mkTree (Tuple { offset: parentOffset } value) moved)
+              (spliceContoursSized width relative childContours)
+
+-- | The centre of each layer's band: the first band's top at 0, each band as
+-- | tall as its tallest node, `gap` between bands.
+layerCentres :: Number -> Map Int Number -> Map Int Number
+layerCentres gap heights =
+  let
+    deepest = fromMaybe 0 (maximum (Map.keys heights))
+    step state depth =
+      let
+        height = fromMaybe 0.0 (Map.lookup depth heights)
+      in
+        { top: state.top + height + gap
+        , centres: Map.insert depth (state.top + height / 2.0) state.centres
+        }
+  in
+    (Array.foldl step { top: 0.0, centres: Map.empty } (Array.range 0 deepest)).centres
+
+-- | The bounding box of every node's box.
+extentOfLayout
+  :: forall r
+   . ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
+  -> Tree { x :: Number, y :: Number, depth :: Int | r }
+  -> TreeExtent
+extentOfLayout getSize laid =
+  let
+    boxes = map
+      ( \node ->
+          let
+            size = getSize node
+          in
+            { left: node.x - size.width / 2.0
+            , right: node.x + size.width / 2.0
+            , top: node.y - size.height / 2.0
+            , bottom: node.y + size.height / 2.0
+            }
+      )
+      (Array.fromFoldable laid)
+    least field = fromMaybe 0.0 (minimum (map field boxes))
+    most field = fromMaybe 0.0 (maximum (map field boxes))
+    left = least _.left
+    top = least _.top
+  in
+    { left, top, width: most _.right - left, height: most _.bottom - top }

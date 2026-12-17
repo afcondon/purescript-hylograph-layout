@@ -33,6 +33,7 @@ import Test.Layout.CalendarGridSpec (runCalendarGridTests)
 import Test.Layout.SwimlaneSpec (runSwimlaneTests)
 import Test.Layout.AdaptersSpec (runAdaptersTests)
 import Test.Layout.PlacedSpec (runPlacedTests)
+import Test.Layout.TreeSizedNaturalSpec (runTreeSizedNaturalTests, treeSizedNaturalTestCount)
 
 main :: Effect Unit
 main = do
@@ -65,9 +66,10 @@ main = do
   swimlaneFailures <- runSwimlaneTests
   adaptersFailures <- runAdaptersTests
   placedFailures <- runPlacedTests
+  treeNaturalFailures <- runTreeSizedNaturalTests
 
   -- Summary
-  let totalFailures = sankeyFailures + sankeyWholeFailures + sankeyScaleFailures + sankeyOptionsFailures + abacusFailures + treeFailures + clusterFailures + stateMachineFailures + adjacencyFailures + packFailures + treemapFailures + partitionFailures + edgebundleFailures + masonryFailures + shelfFailures + waffleFailures + stackedFailures + waterfallFailures + justifiedFailures + binpackFailures + calendarFailures + swimlaneFailures + adaptersFailures + placedFailures
+  let totalFailures = sankeyFailures + sankeyWholeFailures + sankeyScaleFailures + sankeyOptionsFailures + abacusFailures + treeFailures + clusterFailures + stateMachineFailures + adjacencyFailures + packFailures + treemapFailures + partitionFailures + edgebundleFailures + masonryFailures + shelfFailures + waffleFailures + stackedFailures + waterfallFailures + justifiedFailures + binpackFailures + calendarFailures + swimlaneFailures + adaptersFailures + placedFailures + treeNaturalFailures
   log "\n================================"
   log "Summary"
   log "================================"
@@ -95,6 +97,7 @@ main = do
   log $ "Swimlane: " <> show (4 - swimlaneFailures) <> "/4 passed"
   log $ "Adapters: " <> show (4 - adaptersFailures) <> "/4 passed"
   log $ "Placed: " <> show (11 - placedFailures) <> "/11 passed"
+  log $ "Tree (natural): " <> show (treeSizedNaturalTestCount - treeNaturalFailures) <> "/" <> show treeSizedNaturalTestCount <> " passed"
 
   if totalFailures == 0 then do
     log "\nAll tests passed!"
