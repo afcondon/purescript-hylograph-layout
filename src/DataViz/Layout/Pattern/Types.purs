@@ -15,11 +15,14 @@ module DataViz.Layout.Pattern.Types
 
 import Prelude
 
+import DataViz.Layout.Sized (Box)
+
 -- | A 2D point
 type Point = { x :: Number, y :: Number }
 
--- | A positioned rectangle
-type Rect = { x :: Number, y :: Number, width :: Number, height :: Number }
+-- | A positioned rectangle: top-left corner, y down. The same shape as
+-- | `DataViz.Layout.Sized.Box`, which it names.
+type Rect = Box
 
 -- | Padding specification (can be uniform or per-side)
 type Padding =

@@ -21,8 +21,8 @@ module DataViz.Layout.Hierarchy.Tree
   , NodeSize
   , treeSized
   , NaturalTreeConfig
-  , TreeExtent
   , treeSizedNatural
+  , laidTree
   ) where
 
 import Prelude
@@ -37,6 +37,7 @@ import Data.Array as Array
 import Data.Int (toNumber)
 import Data.Map as Map
 import Data.Map (Map)
+import DataViz.Layout.Sized (Box, Laid, Size, boundingBox, boxAround)
 
 -- | Configuration for tree layout
 -- |
@@ -588,7 +589,8 @@ sortByHeight t =
 -- | Node size for layout calculations
 -- | Width affects horizontal spacing (contours track edges, not centers)
 -- | Height affects vertical layer spacing (each layer uses max height at that depth)
-type NodeSize = { width :: Number, height :: Number }
+-- | The same shape as `DataViz.Layout.Sized.Size`, which it names.
+type NodeSize = Size
 
 -- | Size-aware tree layout for heterogeneous nodes, stretched to a width.
 -- |
@@ -878,14 +880,6 @@ type NaturalTreeConfig =
   , layerGap :: Number
   }
 
--- | The box that every laid-out node fits in, edges included.
-type TreeExtent =
-  { left :: Number
-  , top :: Number
-  , width :: Number
-  , height :: Number
-  }
-
 -- | Size-aware tidy tree in the node sizes' own units, with its extent.
 -- |
 -- | Nothing is stretched: x and y are in the same units as the sizes the
@@ -902,18 +896,23 @@ type TreeExtent =
 -- | - Each layer is a band as tall as its tallest node, its nodes centred in
 -- |   it; consecutive bands are `layerGap` apart, so nodes on different
 -- |   layers never overlap.
--- | - `extent` is the bounding box of every node's box.
+-- | - `extent` is the bounding box of every node's box (top-left corner,
+-- |   y down, as `DataViz.Layout.Sized.Box`).
+-- |
+-- | It meets the sized-layout contract of `DataViz.Layout.Sized` (apart,
+-- | within, kept, homogeneous); `laidTree` gives the result as a `Laid` for
+-- | those checks or for any consumer of boxes.
 -- |
 -- | ```purescript
 -- | laid = treeSizedNatural { siblingGap: 10.0, layerGap: 24.0 } nodeSize myTree
--- | -- viewBox: laid.extent.left laid.extent.top laid.extent.width laid.extent.height
+-- | -- viewBox: laid.extent.x laid.extent.y laid.extent.width laid.extent.height
 -- | ```
 treeSizedNatural
   :: forall r
    . NaturalTreeConfig
   -> ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
   -> Tree { x :: Number, y :: Number, depth :: Int | r }
-  -> { tree :: Tree { x :: Number, y :: Number, depth :: Int | r }, extent :: TreeExtent }
+  -> { tree :: Tree { x :: Number, y :: Number, depth :: Int | r }, extent :: Box }
 treeSizedNatural config getSize inputTree =
   let
     withDepth = addDepth 0 inputTree
@@ -999,24 +998,19 @@ extentOfLayout
   :: forall r
    . ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
   -> Tree { x :: Number, y :: Number, depth :: Int | r }
-  -> TreeExtent
+  -> Box
 extentOfLayout getSize laid =
-  let
-    boxes = map
-      ( \node ->
-          let
-            size = getSize node
-          in
-            { left: node.x - size.width / 2.0
-            , right: node.x + size.width / 2.0
-            , top: node.y - size.height / 2.0
-            , bottom: node.y + size.height / 2.0
-            }
-      )
-      (Array.fromFoldable laid)
-    least field = fromMaybe 0.0 (minimum (map field boxes))
-    most field = fromMaybe 0.0 (maximum (map field boxes))
-    left = least _.left
-    top = least _.top
-  in
-    { left, top, width: most _.right - left, height: most _.bottom - top }
+  fromMaybe { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    (boundingBox (map (\node -> boxAround { x: node.x, y: node.y } (getSize node)) (Array.fromFoldable laid)))
+
+-- | A `treeSizedNatural` result as a `Laid`: each node, in pre-order, with
+-- | the box of its size around its centre, and the extent.
+laidTree
+  :: forall r
+   . ({ x :: Number, y :: Number, depth :: Int | r } -> NodeSize)
+  -> { tree :: Tree { x :: Number, y :: Number, depth :: Int | r }, extent :: Box }
+  -> Laid { x :: Number, y :: Number, depth :: Int | r }
+laidTree getSize laid =
+  { nodes: map (\node -> { node, box: boxAround { x: node.x, y: node.y } (getSize node) }) (Array.fromFoldable laid.tree)
+  , extent: laid.extent
+  }

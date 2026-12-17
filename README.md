@@ -56,15 +56,22 @@ result is drawn with a `viewBox` of the extent and nothing is cut off:
 import DataViz.Layout.Hierarchy.Tree (treeSizedNatural)
 
 laid = treeSizedNatural { siblingGap: 10.0, layerGap: 24.0 } (\node -> node.size) myTree
--- laid.tree: each node's x, y is its centre; laid.extent: left, top, width, height
+-- laid.tree: each node's x, y is its centre; laid.extent: a Box (x, y top-left, width, height)
 ```
 
 `treeSized` instead stretches the node centres to a given width; see its
 documentation for what that does.
 
+`treeSizedNatural` meets the contract of `DataViz.Layout.Sized`, shared by
+layouts that honour each node's own size: boxes apart, inside the extent,
+each its node's size, and homogeneous (one scale on both axes). That module
+has the shared `Size`, `Box` and `Laid` types and a check for each law, for
+testing any such layout.
+
 ## Modules
 
 - `DataViz.Layout.Hierarchy.Tree` - Tree layout
+- `DataViz.Layout.Sized` - shapes and law checks shared by layouts that honour each node's own size
 - `DataViz.Layout.Hierarchy.Pack` - Circle packing
 - `DataViz.Layout.Hierarchy.Partition` - Partition/sunburst
 - `DataViz.Layout.Hierarchy.Treemap` - Treemap
