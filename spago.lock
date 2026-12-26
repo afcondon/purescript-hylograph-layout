@@ -74,7 +74,7 @@
     },
     "package_set": {
       "address": {
-        "registry": "88.0.0"
+        "registry": "88.0.1"
       },
       "compiler": ">=0.15.17 <0.16.0",
       "content": {
@@ -303,7 +303,7 @@
         "hylograph-flow-file-format": "0.1.1",
         "hylograph-flow-render": "0.9.0",
         "hylograph-forces": "0.2.0",
-        "hylograph-graph": "0.3.2",
+        "hylograph-graph": "0.3.3",
         "hylograph-graph-json": "0.2.1",
         "hylograph-isometric": "0.2.0",
         "hylograph-layout": "0.7.1",
@@ -1124,8 +1124,8 @@
     },
     "hylograph-graph": {
       "type": "registry",
-      "version": "0.3.2",
-      "integrity": "sha256-j8zZNmuSzYWxPlHaO7DQaqKb0ehNAQK+nDgTuGXw7p4=",
+      "version": "0.3.3",
+      "integrity": "sha256-nE+HS/ear0TG9GWGSghafKiNFpAW+fCGppWEYriotjo=",
       "dependencies": [
         "arrays",
         "either",
